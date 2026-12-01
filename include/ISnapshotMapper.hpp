@@ -17,6 +17,10 @@ public:
 
     [[nodiscard]] virtual BookSnapshotDTO createSnapshot(const LimitOrderBook& book, TimePoint timestamp) const = 0;
 
+    /**
+     * @brief Computes futureReturnY for each snapshot using horizonSteps look-ahead
+     * and trims trailing unlabelled snapshots that lack a future reference point.
+     */
     virtual void populateFutureReturns(std::vector<BookSnapshotDTO>& snapshots, size_t horizonSteps = 1) const = 0;
 };
 

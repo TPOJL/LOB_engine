@@ -11,11 +11,13 @@ classDiagram
     class Money {
         <<Value Object / Money>>
         -int64_t m_amount
-        -string m_currency
+        -char m_currency[8]
+        -setCurrency(const char* curr) void
+        -sameCurrency(Money other) bool
         -checkCurrency(Money other) void
-        +fromDecimal(double amountMajor, string currency)$ Money
+        +fromDecimal(double amountMajor, const char* currency)$ Money
         +amount() int64_t
-        +currency() string
+        +currency() const char*
         +add(Money other) Money
         +subtract(Money other) Money
         +multiply(double factor) Money
@@ -65,6 +67,7 @@ classDiagram
         -uint64_t m_syntheticOrderId
         -mapLobsterEventType(int rawType, int direction)$ EventType
         +filePath() string
+        +parseCsvLine(string line, uint64_t syntheticOrderId)$ DomainEvent
         +readNextEvent() DomainEvent
     }
 
@@ -81,13 +84,16 @@ classDiagram
         -BidMap m_bids
         -AskMap m_asks
         -unordered_map~uint64_t, OrderHandle~ m_orderIndex
-        -bool m_logFills
+        -FillCallback m_onOrderFilled
+        -notifyOrderFilled(DomainEvent order) void
+        -matchAtLevel(DomainEvent incoming, PriceLevel level, bool matchedAny) void
+        -removeOrder(iterator idxIt) void
         -handleBuy(DomainEvent incoming) void
         -handleSell(DomainEvent incoming) void
         -handleCancel(DomainEvent event) void
         -handleModify(DomainEvent event) void
-        -removeOrder(iterator idxIt) void
-        +setLogFills(bool enabled) void
+        +setOnOrderFilled(FillCallback callback) void
+        +clear() void
         +applyEvent(DomainEvent event) void
         +replay(vector~DomainEvent~ history) void
         +hasBothSides() bool
@@ -142,6 +148,12 @@ classDiagram
 
     class SelfTestService {
         <<Service Layer>>
+        -require(bool condition, const char* message)$ void
+        -verifyBookInvariants(LimitOrderBook book)$ void
+        -runMoneyTests()$ void
+        -runDomainEventAndGatewayTests()$ void
+        -runMatchingEngineTests()$ void
+        -runSnapshotAndServiceTests()$ void
         +runAll()$ void
     }
 
@@ -173,6 +185,7 @@ classDiagram
     MarketSimulationService ..> BookSnapshotDTO : returns vector
 
     SelfTestService ..> MarketSimulationService : tests
+    SelfTestService ..> MarketDataGateway : tests CSV parser
     SelfTestService ..> StubMarketDataGateway : uses
     SelfTestService ..> BookSnapshotMapper : tests
 ```
@@ -198,10 +211,10 @@ skinparam packageStyle rectangle
 package "Value Objects & Domain Events" {
     class Money <<Value Object / Money>> {
         - m_amount : int64_t
-        - m_currency : string
-        + {static} fromDecimal(amountMajor : double, currency : string) : Money
+        - m_currency : char[8]
+        + {static} fromDecimal(amountMajor : double, currency : const char*) : Money
         + amount() : int64_t
-        + currency() : const string&
+        + currency() : const char*
         + add(other : Money) : Money
         + subtract(other : Money) : Money
         + multiply(factor : double) : Money
@@ -244,6 +257,7 @@ package "Input Gateway Layer" {
         - m_syntheticOrderId : uint64_t
         - {static} mapLobsterEventType(rawType : int, direction : int) : EventType
         + filePath() : const string&
+        + {static} parseCsvLine(line : const string&, syntheticOrderId : uint64_t&) : DomainEvent
         + readNextEvent() : DomainEvent
     }
 
@@ -265,7 +279,10 @@ package "Core Matching Engine" {
         - m_bids : map<Money, PriceLevel, BidPriceCompare>
         - m_asks : map<Money, PriceLevel>
         - m_orderIndex : unordered_map<uint64_t, OrderHandle>
-        - m_logFills : bool
+        - m_onOrderFilled : FillCallback
+        - matchAtLevel(incoming : DomainEvent&, level : PriceLevel&, matchedAny : bool&) : void
+        + setOnOrderFilled(callback : FillCallback) : void
+        + clear() : void
         + applyEvent(event : DomainEvent) : void
         + replay(history : vector<DomainEvent>) : void
         + hasBothSides() : bool
@@ -306,6 +323,8 @@ package "Application Service Layer" {
     }
 
     class SelfTestService <<Service Layer>> {
+        - {static} require(condition : bool, message : const char*) : void
+        - {static} verifyBookInvariants(book : const LimitOrderBook&) : void
         + {static} runAll() : void
     }
 }
@@ -326,6 +345,7 @@ MarketSimulationService --> ISnapshotMapper
 MarketSimulationService ..> IMarketDataGateway
 MarketSimulationService ..> BookSnapshotDTO
 SelfTestService ..> MarketSimulationService
+SelfTestService ..> MarketDataGateway
 SelfTestService ..> StubMarketDataGateway
 SelfTestService ..> BookSnapshotMapper
 @enduml

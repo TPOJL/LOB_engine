@@ -52,48 +52,57 @@ public:
 
     [[nodiscard]] const std::string& filePath() const noexcept { return m_filePath; }
 
+    /**
+     * @brief Parses a single LOBSTER CSV message line into a DomainEvent.
+     * Returns DomainEvent::nullEvent() for empty, malformed, or unsupported event lines.
+     */
+    [[nodiscard]] static DomainEvent parseCsvLine(const std::string& line, uint64_t& syntheticOrderId) {
+        if (line.empty()) return DomainEvent::nullEvent();
+
+        const char* ptr = line.c_str();
+        char* end = nullptr;
+
+        double timeSeconds = std::strtod(ptr, &end);
+        if (ptr == end || *end != ',') return DomainEvent::nullEvent();
+
+        ptr = end + 1;
+        int rawType = static_cast<int>(std::strtol(ptr, &end, 10));
+        if (ptr == end || *end != ',') return DomainEvent::nullEvent();
+
+        ptr = end + 1;
+        uint64_t orderId = std::strtoull(ptr, &end, 10);
+        if (ptr == end || *end != ',') return DomainEvent::nullEvent();
+
+        ptr = end + 1;
+        auto volume = static_cast<uint32_t>(std::strtoul(ptr, &end, 10));
+        if (ptr == end || *end != ',') return DomainEvent::nullEvent();
+
+        ptr = end + 1;
+        int64_t rawPrice = std::strtoll(ptr, &end, 10);
+        if (ptr == end || *end != ',') return DomainEvent::nullEvent();
+
+        ptr = end + 1;
+        int direction = static_cast<int>(std::strtol(ptr, &end, 10));
+        if (ptr == end) return DomainEvent::nullEvent();
+
+        EventType mappedType = mapLobsterEventType(rawType, direction);
+        if (mappedType == EventType::NONE) return DomainEvent::nullEvent();
+
+        auto nanos = std::chrono::nanoseconds(static_cast<int64_t>(std::llround(timeSeconds * 1e9)));
+
+        return DomainEvent{
+            TimePoint(std::chrono::duration_cast<TimePoint::duration>(nanos)),
+            (rawType == 4) ? (++syntheticOrderId) : orderId,
+            Money(rawPrice / 100, "USD"),
+            volume,
+            mappedType
+        };
+    }
+
     [[nodiscard]] DomainEvent readNextEvent() override {
         while (std::getline(m_stream, m_lineBuffer)) {
-            if (m_lineBuffer.empty()) continue;
-
-            const char* ptr = m_lineBuffer.c_str();
-            char* end = nullptr;
-
-            double timeSeconds = std::strtod(ptr, &end);
-            if (ptr == end || *end != ',') continue;
-
-            ptr = end + 1;
-            int rawType = static_cast<int>(std::strtol(ptr, &end, 10));
-            if (ptr == end || *end != ',') continue;
-
-            ptr = end + 1;
-            uint64_t orderId = std::strtoull(ptr, &end, 10);
-            if (ptr == end || *end != ',') continue;
-
-            ptr = end + 1;
-            auto volume = static_cast<uint32_t>(std::strtoul(ptr, &end, 10));
-            if (ptr == end || *end != ',') continue;
-
-            ptr = end + 1;
-            int64_t rawPrice = std::strtoll(ptr, &end, 10);
-            if (ptr == end || *end != ',') continue;
-
-            ptr = end + 1;
-            int direction = static_cast<int>(std::strtol(ptr, &end, 10));
-            if (ptr == end) continue;
-
-            EventType mappedType = mapLobsterEventType(rawType, direction);
-            if (mappedType == EventType::NONE) continue;
-
-            auto nanos = std::chrono::nanoseconds(static_cast<int64_t>(std::llround(timeSeconds * 1e9)));
-
-            return DomainEvent{
-                TimePoint(std::chrono::duration_cast<TimePoint::duration>(nanos)),
-                (rawType == 4) ? (++m_syntheticOrderId) : orderId,
-                Money(rawPrice / 100, "USD"),
-                volume,
-                mappedType
-            };
+            DomainEvent event = parseCsvLine(m_lineBuffer, m_syntheticOrderId);
+            if (!event.isNull()) return event;
         }
         return DomainEvent::endOfStream();
     }

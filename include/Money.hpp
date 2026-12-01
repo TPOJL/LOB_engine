@@ -1,11 +1,13 @@
 #pragma once
 
-#include <iostream>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <ostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
-#include <stdexcept>
-#include <cmath>
-#include <utility>
 
 namespace lob {
 
@@ -20,30 +22,52 @@ public:
 
 /**
  * @brief Money Value Object implementation based on Martin Fowler's pattern.
+ * Stores fixed-point integer cents and a compact 8-byte currency buffer (16 bytes total,
+ * trivially copyable, zero heap allocations on hot paths).
  */
 class Money {
 private:
-    int64_t m_amount;
-    std::string m_currency;
+    int64_t m_amount = 0;
+    char m_currency[8] = {};
+
+    void setCurrency(const char* curr) noexcept {
+        std::memset(m_currency, 0, sizeof(m_currency));
+        if (!curr) return;
+        for (size_t i = 0; i < sizeof(m_currency) - 1 && curr[i] != '\0'; ++i) {
+            m_currency[i] = curr[i];
+        }
+    }
+
+    bool sameCurrency(const Money& other) const noexcept {
+        return std::memcmp(m_currency, other.m_currency, sizeof(m_currency)) == 0;
+    }
 
     void checkCurrency(const Money& other) const {
-        if (m_currency != other.m_currency) {
+        if (!sameCurrency(other)) {
             throw CurrencyMismatchException(m_currency, other.m_currency);
         }
     }
 
 public:
-    Money() : m_amount(0), m_currency("PLN") {}
+    Money() noexcept : m_amount(0) { setCurrency("PLN"); }
 
-    Money(int64_t amount, std::string currency) : m_amount(amount), m_currency(std::move(currency)) {}
+    Money(int64_t amount, const char* currency) noexcept : m_amount(amount) {
+        setCurrency(currency);
+    }
 
-    [[nodiscard]] static Money fromDecimal(double amountMajor, const std::string& currency = "PLN") {
+    Money(int64_t amount, const std::string& currency) noexcept : Money(amount, currency.c_str()) {}
+
+    [[nodiscard]] static Money fromDecimal(double amountMajor, const char* currency = "PLN") {
         int64_t cents = static_cast<int64_t>(std::round(amountMajor * 100.0));
         return Money(cents, currency);
     }
 
+    [[nodiscard]] static Money fromDecimal(double amountMajor, const std::string& currency) {
+        return fromDecimal(amountMajor, currency.c_str());
+    }
+
     [[nodiscard]] int64_t amount() const noexcept { return m_amount; }
-    [[nodiscard]] const std::string& currency() const noexcept { return m_currency; }
+    [[nodiscard]] const char* currency() const noexcept { return m_currency; }
 
     [[nodiscard]] Money add(const Money& other) const {
         checkCurrency(other);
@@ -59,8 +83,6 @@ public:
         int64_t newAmount = static_cast<int64_t>(std::round(static_cast<double>(m_amount) * factor));
         return Money(newAmount, m_currency);
     }
-
-    [[nodiscard]] Money multiplay(double factor) const { return multiply(factor); }
 
     [[nodiscard]] std::vector<Money> allocate(const std::vector<int>& ratios) const {
         if (ratios.empty()) {
@@ -106,10 +128,9 @@ public:
     }
 
     [[nodiscard]] bool greaterThan(const Money& other) const { return compareTo(other) > 0; }
-    [[nodiscard]] bool greaterThen(const Money& other) const { return greaterThan(other); }
 
     bool operator==(const Money& other) const noexcept {
-        return m_amount == other.m_amount && m_currency == other.m_currency;
+        return m_amount == other.m_amount && sameCurrency(other);
     }
 
     bool operator!=(const Money& other) const noexcept { return !(*this == other); }

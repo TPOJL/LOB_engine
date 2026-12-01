@@ -38,10 +38,25 @@ public:
      * @brief Coordinates a full simulation run from a market data gateway and returns collected DTO snapshots.
      */
     std::vector<BookSnapshotDTO> runSimulation(IMarketDataGateway& gateway, uint64_t maxPrintEvents = 10, size_t maxPrintSnapshots = 10) {
+        m_book.clear();
+
+        if (maxPrintEvents > 0) {
+            m_book.setOnOrderFilled([](const DomainEvent& order) {
+                std::cout << "   -> Order FILLED: id=" << order.orderId
+                          << " | type=" << eventTypeToString(order.type)
+                          << " | price=" << order.price << '\n';
+            });
+        } else {
+            m_book.setOnOrderFilled(nullptr);
+        }
+
         uint64_t processedEvents = 0;
         std::vector<BookSnapshotDTO> snapshots;
 
+        std::ios::fmtflags savedFlags = std::cout.flags();
+        std::streamsize savedPrecision = std::cout.precision();
         std::cout << std::fixed << std::setprecision(6);
+
         auto startTime = std::chrono::steady_clock::now();
 
         while (true) {
@@ -53,11 +68,14 @@ public:
             ++processedEvents;
             bool shouldPrint = (processedEvents <= maxPrintEvents);
 
+            if (processedEvents == maxPrintEvents + 1) {
+                m_book.setOnOrderFilled(nullptr);
+            }
+
             if (shouldPrint) {
                 std::cout << "#" << std::setw(2) << processedEvents << " " << event << '\n';
             }
 
-            m_book.setLogFills(shouldPrint);
             m_book.applyEvent(event);
 
             if (m_snapshotIntervalEvents > 0 && (processedEvents % m_snapshotIntervalEvents == 0) && m_book.hasBothSides()) {
@@ -65,6 +83,7 @@ public:
             }
         }
 
+        m_book.setOnOrderFilled(nullptr);
         m_snapshotMapper.populateFutureReturns(snapshots, m_futureHorizonSteps);
 
         auto endTime = std::chrono::steady_clock::now();
@@ -95,6 +114,8 @@ public:
             }
         }
 
+        std::cout.flags(savedFlags);
+        std::cout.precision(savedPrecision);
         return snapshots;
     }
 

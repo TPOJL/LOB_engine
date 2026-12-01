@@ -1,6 +1,6 @@
 # High-Performance Limit Order Book (LOB) Engine & Microstructure Feature Pipeline
 
-A deterministic, low-latency **Limit Order Book (LOB)** matching engine and market microstructure feature extraction pipeline written in modern **C++**.
+A deterministic, low-latency **Limit Order Book (LOB)** matching engine and market microstructure feature extraction pipeline written in modern **C++** (portable across C++14 and C++20).
 
 Developed as part of quantitative and statistical market microstructure research (**Hierarchical Correlation Reconstruction — HCR**) under the supervision of **Prof. Jarosław Duda** at **Jagiellonian University** (*Uniwersytet Jagielloński w Krakowie*).
 
@@ -8,29 +8,30 @@ Developed as part of quantitative and statistical market microstructure research
 
 ## Key Engineering Highlights
 
-* **Strict Price-Time Priority (FIFO) Matching Engine:** Full support for passive limit order queuing, aggressive spread-crossing sweeps across multiple price levels, partial fills, in-place volume reductions, price-level modifications, and cancellations.
+* **Strict Price-Time Priority (FIFO) Matching Engine:** Full support for passive limit order queuing, aggressive spread-crossing sweeps across multiple price levels with strict limit price protection, partial fills, in-place volume reductions (preserving FIFO queue rank), price-level modifications (including crossing modifies), cancellations, and exception-safe Event Sourcing replay.
 * **$O(1)$ Order Lifecycle & Top-of-Book Metrics:** Iterator-caching hash index (`std::unordered_map<uint64_t, OrderHandle>`) enables $O(1)$ order cancellation, $O(1)$ in-place modification, and $O(1)$ top-of-book aggregated volume retrieval without scanning order queues.
-* **Zero-Allocation CSV Hot-Path Ingestion:** Custom pointer-based parser (`std::strtod` / `std::strtoll` over a pre-reserved line buffer) processes **665,000+ NASDAQ ITCH / LOBSTER events in ~0.7s** on a single thread while automatically reconstructing aggressive spread-crossing orders from execution messages.
-* **Enterprise Architecture (Martin Fowler's PoEAA):** Clean separation of concerns across ingestion gateways, domain models, event sourcing logs, snapshot mappers, data transfer objects (DTOs), and application service layers.
-* **Sanitizer-Verified Memory Safety:** Zero heap leaks, zero undefined behavior, and strict warning-free compilation (`-Wall -Wextra -Werror`) verified under **AddressSanitizer (ASan)** and **UndefinedBehaviorSanitizer (UBSan)**.
+* **Compact 16-Byte Zero-Allocation `Money` Value Object:** Martin Fowler's `Money` pattern implemented with `int64_t` fixed-point cents and a fixed `char[8]` currency buffer (`sizeof(Money) == 16`, trivially copyable, zero heap allocations, fast `memcmp` currency checks inside red-black tree lookups).
+* **High-Throughput Single-Threaded Ingestion:** Custom pointer-based CSV parser (`std::strtod` / `std::strtoll` over a pre-reserved line buffer) processes **665,149 NASDAQ LOBSTER events in ~125 ms (~5.3M events/sec under `-O3`)**, automatically reconstructing aggressive spread-crossing orders from execution messages (`Type 4`).
+* **Zero-I/O Domain Model & Enterprise Architecture (Martin Fowler's PoEAA):** Complete separation across gateways, domain models (`FillCallback` instead of `<iostream>`), snapshot mappers (with unlabelled tail trimming), DTOs, and application service layers.
+* **Release-Safe Self-Tests & Sanitizer Verification:** Comprehensive invariant-checked test suite (`SelfTestService` using always-active `require()` checks safe under `-DNDEBUG`), verified warning-free (`-Wall -Wextra -Werror`) under **AddressSanitizer (ASan)** and **UndefinedBehaviorSanitizer (UBSan)**.
 
 ---
 
 ## Enterprise Architecture & Design Patterns
 
-The codebase strictly adheres to **Martin Fowler's *Patterns of Enterprise Application Architecture (PoEAA)*** and **Domain-Driven Design (DDD)** principles to keep the matching core decoupled from I/O and statistical analysis modules:
+The codebase strictly adheres to **Martin Fowler's *Patterns of Enterprise Application Architecture (PoEAA)*** and **Domain-Driven Design (DDD)** principles to keep the matching core decoupled from I/O and downstream statistical modules:
 
 | Pattern (Martin Fowler) | Component / Header | Architectural Responsibility |
 | :--- | :--- | :--- |
-| **Money & Value Object** | [`include/Money.hpp`](include/Money.hpp) | Exact 64-bit integer fixed-point monetary representation (`int64_t` cents), currency-mismatch guards, and remainder-preserving proportional allocation (`allocate()`) with zero floating-point rounding drift. |
-| **Domain Event & Special Case** | [`include/DomainEvent.hpp`](include/DomainEvent.hpp) | Immutable representation of standardized market events (`BUY`, `SELL`, `MODIFY`, `CANCEL`) paired with `nullEvent()` and `endOfStream()` Special Case factories to eliminate null-pointer checks on the hot path. |
+| **Money & Value Object** | [`include/Money.hpp`](include/Money.hpp) | Exact 64-bit integer fixed-point monetary representation (`int64_t` cents + fixed `char[8]` currency buffer, 16 bytes trivially copyable), currency-mismatch guards, and remainder-preserving proportional allocation (`allocate()`). |
+| **Domain Event & Special Case** | [`include/DomainEvent.hpp`](include/DomainEvent.hpp) | Immutable representation of standardized market events (`BUY`, `SELL`, `MODIFY`, `CANCEL`) paired with `nullEvent()` and `endOfStream()` Special Case factories. |
 | **Separated Interface** | [`include/IMarketDataGateway.hpp`](include/IMarketDataGateway.hpp)<br>[`include/ISnapshotMapper.hpp`](include/ISnapshotMapper.hpp) | Pure abstract contracts decoupling the engine and service layer from concrete data sources and feature-extraction formulas. |
-| **Gateway** | [`include/MarketDataGateway.hpp`](include/MarketDataGateway.hpp) | Encapsulates external LOBSTER CSV streaming and translates exchange execution records (`Type 4`) into synthetic aggressive `BUY`/`SELL` domain orders so the matching engine executes all fills end-to-end. |
+| **Gateway** | [`include/MarketDataGateway.hpp`](include/MarketDataGateway.hpp) | Encapsulates external LOBSTER CSV streaming (`parseCsvLine`) and translates exchange execution records (`Type 4`) into synthetic aggressive `BUY`/`SELL` domain orders so the matching engine executes all fills end-to-end. |
 | **Service Stub** | [`include/IMarketDataGateway.hpp`](include/IMarketDataGateway.hpp) | `StubMarketDataGateway` provides deterministic in-memory event streams for isolated unit testing without file system I/O. |
-| **Domain Model & Event Sourcing** | [`include/LimitOrderBook.hpp`](include/LimitOrderBook.hpp) | Core matching engine maintaining bid/ask price trees, FIFO queues, an $O(1)$ `OrderHandle` index, an append-only audit log (`m_eventLog`), and full deterministic state reconstruction via `replay()`. |
+| **Domain Model & Event Sourcing** | [`include/LimitOrderBook.hpp`](include/LimitOrderBook.hpp) | Pure, console-I/O-free matching core maintaining bid/ask price trees, FIFO queues, an $O(1)$ `OrderHandle` index, optional `FillCallback`, exception-safe `m_eventLog`, `clear()`, and deterministic `replay()`. |
 | **Data Transfer Object (DTO)** | [`include/BookSnapshotDTO.hpp`](include/BookSnapshotDTO.hpp) | Lightweight, logic-free transport structure carrying extracted microstructure features (`timestamp`, `midPrice`, `imbalanceX`, `futureReturnY`) to downstream statistical analyzers. |
-| **Mapper** | [`include/BookSnapshotMapper.hpp`](include/BookSnapshotMapper.hpp) | Translates `LimitOrderBook` domain state into `BookSnapshotDTO` records in $O(1)$ time without polluting the order book with statistical logic. |
-| **Service Layer** | [`include/MarketSimulationService.hpp`](include/MarketSimulationService.hpp)<br>[`include/SelfTestService.hpp`](include/SelfTestService.hpp) | Defines the application boundary, orchestrating data ingestion, order book state transitions, periodic DTO snapshot extraction, and automated invariant self-tests. |
+| **Mapper** | [`include/BookSnapshotMapper.hpp`](include/BookSnapshotMapper.hpp) | Translates `LimitOrderBook` domain state into `BookSnapshotDTO` records in $O(1)$ time and trims trailing unlabelled `horizonSteps` rows in `populateFutureReturns()` to prevent synthetic zero-return bias. |
+| **Service Layer** | [`include/MarketSimulationService.hpp`](include/MarketSimulationService.hpp)<br>[`include/SelfTestService.hpp`](include/SelfTestService.hpp) | Defines the application boundary: orchestrates clean simulation resets, fill logging, periodic DTO extraction, stream-format restoration, and exhaustive Release-safe invariant self-tests. |
 
 ---
 
@@ -45,8 +46,8 @@ classDiagram
     class Money {
         <<Value Object / Money>>
         -int64_t m_amount
-        -string m_currency
-        +fromDecimal(double amountMajor, string currency)$ Money
+        -char m_currency[8]
+        +fromDecimal(double amountMajor, const char* currency)$ Money
         +add(Money other) Money
         +subtract(Money other) Money
         +multiply(double factor) Money
@@ -75,6 +76,7 @@ classDiagram
         -string m_filePath
         -ifstream m_stream
         -uint64_t m_syntheticOrderId
+        +parseCsvLine(string line, uint64_t syntheticOrderId)$ DomainEvent
         +readNextEvent() DomainEvent
     }
 
@@ -90,6 +92,9 @@ classDiagram
         -BidMap m_bids
         -AskMap m_asks
         -unordered_map~uint64_t, OrderHandle~ m_orderIndex
+        -FillCallback m_onOrderFilled
+        +setOnOrderFilled(FillCallback callback) void
+        +clear() void
         +applyEvent(DomainEvent event) void
         +replay(vector~DomainEvent~ history) void
         +hasBothSides() bool
@@ -140,6 +145,7 @@ classDiagram
     MarketSimulationService ..> IMarketDataGateway : coordinates
     MarketSimulationService ..> BookSnapshotDTO : returns
     SelfTestService ..> MarketSimulationService : tests
+    SelfTestService ..> MarketDataGateway : tests CSV parser
     SelfTestService ..> StubMarketDataGateway : uses
 ```
 
@@ -151,7 +157,7 @@ classDiagram
 | :--- | :---: | :--- |
 | **Best Bid / Best Ask Lookup** | $O(1)$ | Cached tree extremes via `m_bids.begin()` (`std::map` with descending comparator) and `m_asks.begin()`. |
 | **Order Cancellation (`CANCEL`)** | $O(1)$ amortized | Direct lookup via `m_orderIndex` (`std::unordered_map<uint64_t, OrderHandle>`) storing stable `std::list` and `std::map` iterators; $O(\log L)$ only when the last order at a price level is erased. |
-| **In-Place Volume Reduction (`MODIFY`)** | $O(1)$ amortized | Direct iterator dereference via `OrderHandle` updates both order volume and `PriceLevel::totalVolume` in $O(1)$. |
+| **In-Place Volume Reduction (`MODIFY`)** | $O(1)$ amortized | Direct iterator dereference via `OrderHandle` updates both order volume and `PriceLevel::totalVolume` in $O(1)$ while preserving FIFO queue priority. |
 | **Limit Order Insertion** | $O(\log L)$ | $L$ is the number of active price levels (`std::map::emplace` + $O(1)$ `std::list::push_back`). |
 | **Snapshot Feature Extraction (`DTO`)** | $O(1)$ | Reads top-of-book prices and pre-aggregated `PriceLevel::totalVolume` directly from `begin()` iterators without traversing order queues. |
 
@@ -165,6 +171,7 @@ At every configured sampling interval where both sides of the book are populated
    $$X_t = \frac{V_{\text{bid}, 1}(t) - V_{\text{ask}, 1}(t)}{V_{\text{bid}, 1}(t) + V_{\text{ask}, 1}(t)}$$
 3. **Future Mid-Price Return ($Y_t$ over horizon $k$):**
    $$Y_t = M_{t + k} - M_t$$
+   *(Trailing $k$ snapshots without a future look-ahead point at $t + k$ are automatically trimmed to avoid artificial zero-return distortion.)*
 
 ---
 
@@ -173,31 +180,33 @@ At every configured sampling interval where both sides of the book are populated
 ```text
 LOB_engine/
 ├── include/
-│   ├── Money.hpp                    # Fixed-point Money Value Object
+│   ├── Money.hpp                    # Fixed-point 16-byte Money Value Object
 │   ├── DomainEvent.hpp              # Standardized Domain Event & Special Cases
 │   ├── IMarketDataGateway.hpp       # Separated Interface & in-memory Service Stub
 │   ├── MarketDataGateway.hpp        # Fast CSV Gateway & LOBSTER Type-4 re-indexer
-│   ├── LimitOrderBook.hpp           # FIFO Matching Engine & Event Sourcing core
+│   ├── LimitOrderBook.hpp           # Zero-I/O FIFO Matching Engine & Event Sourcing
 │   ├── BookSnapshotDTO.hpp          # Data Transfer Object for statistical features
 │   ├── ISnapshotMapper.hpp          # Separated Interface for snapshot extraction
-│   ├── BookSnapshotMapper.hpp       # O(1) Domain-to-DTO Mapper
+│   ├── BookSnapshotMapper.hpp       # O(1) Domain-to-DTO Mapper with tail trimming
 │   ├── MarketSimulationService.hpp  # Service Layer coordinating simulation pipeline
-│   └── SelfTestService.hpp          # Diagnostic Service Layer running unit tests
-├── main.cpp                         # Clean application entry point
+│   └── SelfTestService.hpp          # Release-safe Diagnostic Service Layer & invariant checks
+├── txt/
+│   └── 2026-12-01_pre_refactoring_code_audit.txt  # Engineering code audit notes
+├── main.cpp                         # Minimal application entry point
 ├── UML_CLASS_DIAGRAM.md             # Full Mermaid & PlantUML class diagrams
 └── README.md
 ```
 
 ---
 
-## Building, Running & Sanitizer Verification
+## Building, Running & Verification
 
 ### Prerequisites
 * **Compiler:** `clang++` (macOS / Linux) or `g++` supporting C++14 / C++20.
 
-### 1. Release / Performance Build
+### 1. Release / Performance Build (`-O3 -DNDEBUG`)
 ```bash
-clang++ -std=c++20 -Wall -Wextra -Werror -O3 -Iinclude main.cpp -o lob_engine
+clang++ -std=c++20 -Wall -Wextra -Werror -O3 -DNDEBUG -Iinclude main.cpp -o lob_engine
 ./lob_engine
 ```
 
@@ -207,20 +216,23 @@ clang++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -g -Iinclu
 ./lob_test
 ```
 
-### Sample Output (LOBSTER NASDAQ Dataset)
+### Sample Output (LOBSTER NASDAQ MSFT Dataset, Release `-O3`)
 ```text
-=== Money Value Object Tests ===
-Money Value Object & Exact Allocation tests: PASSED
+=== 1. Money Value Object Tests ===
+Money arithmetic, exact allocation & guards: PASSED
 
-=== LimitOrderBook, Service Stub & Snapshot Mapper Tests ===
-FIFO, Partial Fill, Full Sweep & Modify via Service Layer + Stub: PASSED
-Event Sourcing State Replay test: PASSED
-BookSnapshotDTO & Mapper test: PASSED ([Snapshot t=0.00s | midPrice=99.50 | imbalanceX=0.50 | futureReturnY=0.00])
-Order Cancel & Empty Book cleanup test: PASSED
+=== 2. DomainEvent & MarketDataGateway Tests ===
+DomainEvent Special Cases, CSV parsing & Type 4 re-indexing: PASSED
+
+=== 3. LimitOrderBook Matching Engine & Invariants Tests ===
+FIFO, Sweeps, Price Protection, Modify/Cancel, Callbacks & Replay: PASSED
+
+=== 4. BookSnapshotMapper & MarketSimulationService Tests ===
+Snapshot Mapper, Horizon Trimming & Simulation Service Layer: PASSED
 
 === LOBSTER MarketSimulationService (Service Layer) ===
 Reading from: ../MSFT_data/MSFT_message.csv
 ... (665139 more events processed)
-Simulation finished in 715.58 ms | Total logged events: 665149 | Captured snapshots: 6651 | Active resting orders: 4329
+Simulation finished in 125.61 ms | Total logged events: 665149 | Captured snapshots: 6650 | Active resting orders: 4329
 Final Best Bid: 30.13 USD (vol: 50626) | Final Best Ask: 30.14 USD (vol: 16600)
 ```

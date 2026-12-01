@@ -1,0 +1,121 @@
+================================================================================
+LOB ENGINE — PRE-REFACTORING CODE AUDIT
+Date: 2026-12-01
+Scope: Core Matching Engine, Money Value Object, Snapshot Mapper, Service Layer
+Stage: Pre-Plugin / Statistical Analyzer Milestone (commit 88d1444)
+================================================================================
+
+This document records the technical weaknesses, subtle bugs, performance
+bottlenecks, and architectural issues identified across the codebase before
+proceeding to the pluggable statistical analysis module (IAnalyzerPlugin /
+HCRCorrelationAnalyzer / Registry).
+
+--------------------------------------------------------------------------------
+1. CORRECTNESS & LOGIC ISSUES (HIGH PRIORITY)
+--------------------------------------------------------------------------------
+
+1.1. BookSnapshotMapper::populateFutureReturns leaves unlabelled tail entries
+     File: include/BookSnapshotMapper.hpp (lines 39-45)
+     Problem:
+       For a snapshot vector of size N and horizon k = horizonSteps, the last k
+       elements have no future midPrice at index (i + k). They remained in the
+       vector with their default value futureReturnY = 0.0, making them
+       indistinguishable from genuine zero-return observations.
+     Impact:
+       Passing these trailing snapshots into statistical / HCR correlation
+       analyzers introduces synthetic zero-return bias.
+     Fix:
+       Truncate the trailing unlabelled elements (snapshots.resize(N - k), or
+       clear when N <= k) after populating valid returns.
+
+1.2. SelfTestService relies on C assert(), which vanishes under -DNDEBUG
+     File: include/SelfTestService.hpp (lines 24-70)
+     Problem:
+       All domain invariant checks used standard assert(). In Release builds
+       compiled with -O3 -DNDEBUG, assert() expands to nothing, so failing
+       tests would silently print "PASSED".
+     Fix:
+       Replace assert() with an always-active require(condition, message) check
+       that throws std::runtime_error regardless of build configuration.
+
+1.3. MarketSimulationService::runSimulation does not reset order book state
+     File: include/MarketSimulationService.hpp (line 40)
+     Problem:
+       Calling runSimulation() more than once on the same service instance
+       reuses stale resting orders and m_eventLog entries from the previous run.
+     Fix:
+       Expose LimitOrderBook::clear() and call m_book.clear() at the start of
+       each runSimulation() invocation.
+
+1.4. Residual typo alias methods in Money
+     File: include/Money.hpp (lines 63, 109)
+     Problem:
+       Leftover typo methods multiplay() and greaterThen() remained in the
+       public API of Money.
+     Fix:
+       Remove both typo aliases while preserving the full Martin Fowler Money
+       Value Object interface.
+
+--------------------------------------------------------------------------------
+2. PERFORMANCE BOTTLENECKS (LOW-LATENCY C++)
+--------------------------------------------------------------------------------
+
+2.1. std::string currency storage inside Money Value Object
+     File: include/Money.hpp (line 27)
+     Problem:
+       Money is used as the std::map key for both bid and ask books and is
+       stored inside every DomainEvent in m_eventLog (665,149+ events on MSFT).
+       Storing std::string m_currency inflates sizeof(Money) to 32 bytes, makes
+       Money non-trivially copyable, and triggers string comparisons on every
+       O(log L) red-black tree lookup and insertion.
+     Fix:
+       Preserve Martin Fowler's Money Value Object pattern completely, but
+       replace std::string m_currency with a fixed 8-byte char buffer
+       (char m_currency[8]). Money shrinks to 16 bytes with zero padding,
+       becomes trivially copyable with zero heap allocations, and compares
+       currencies via fast fixed-size memcmp.
+
+2.2. Per-order heap allocations in std::list<DomainEvent> (noted trade-off)
+     File: include/LimitOrderBook.hpp (line 23)
+     Observation:
+       Each resting order allocates a std::list node on the heap. Replacing
+       this with a custom intrusive object pool would further improve cache
+       locality, but is deferred to keep the codebase simple and readable
+       (current single-threaded throughput is already ~1M events/sec).
+
+--------------------------------------------------------------------------------
+3. ARCHITECTURE & CLEAN CODE ISSUES
+--------------------------------------------------------------------------------
+
+3.1. Console I/O (<iostream> / std::cout) coupled inside Domain Model
+     File: include/LimitOrderBook.hpp (lines 4, 46-51)
+     Problem:
+       LimitOrderBook depended directly on <iostream> and printed filled orders
+       to std::cout. Under Martin Fowler's architecture, the Domain Model
+       should remain isolated from presentation/console I/O.
+     Fix:
+       Replace hardcoded std::cout logging with an optional FillCallback
+       (std::function<void(const DomainEvent&)>), configured by the
+       MarketSimulationService (Service Layer).
+
+3.2. Duplicated FIFO matching loop in handleBuy and handleSell
+     File: include/LimitOrderBook.hpp (lines 71-157)
+     Problem:
+       Identical FIFO volume subtraction, resting-order removal, and fill
+       notification logic was duplicated across handleBuy() and handleSell().
+     Fix:
+       Extract a clean, non-template helper matchAtLevel() used by both sides.
+
+3.3. Minor hygiene issues
+     - include/SelfTestService.hpp (line 7): unused #include "MarketDataGateway.hpp"
+       (only StubMarketDataGateway from IMarketDataGateway.hpp is used).
+     - include/MarketSimulationService.hpp (line 44): std::cout formatting flags
+       (std::fixed, std::setprecision) were mutated globally without restoring
+       previous stream state upon return.
+
+3.4. LOBSTER pre-market resting orders (accepted dataset characteristic)
+     Observation:
+       Early CANCEL messages in LOBSTER message files reference orders placed
+       before 09:30:00 (present only in the companion *_orderbook.csv). Because
+       the engine initializes empty and safely ignores unknown cancellations in
+       O(1), this behavior is intentionally kept as-is for transparency.

@@ -37,11 +37,18 @@ public:
     }
 
     void populateFutureReturns(std::vector<BookSnapshotDTO>& snapshots, size_t horizonSteps = 1) const override {
-        if (horizonSteps == 0 || snapshots.size() <= horizonSteps) return;
+        if (horizonSteps == 0) return;
 
-        for (size_t i = 0; i + horizonSteps < snapshots.size(); ++i) {
+        if (snapshots.size() <= horizonSteps) {
+            snapshots.clear();
+            return;
+        }
+
+        size_t validCount = snapshots.size() - horizonSteps;
+        for (size_t i = 0; i < validCount; ++i) {
             snapshots[i].futureReturnY = snapshots[i + horizonSteps].midPrice - snapshots[i].midPrice;
         }
+        snapshots.resize(validCount);
     }
 };
 
