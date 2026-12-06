@@ -19,6 +19,21 @@ namespace lob {
  */
 class MarketSimulationService {
 private:
+    struct SimulationScopeGuard {
+        LimitOrderBook& book;
+        std::ios::fmtflags flags;
+        std::streamsize precision;
+
+        explicit SimulationScopeGuard(LimitOrderBook& b) noexcept
+            : book(b), flags(std::cout.flags()), precision(std::cout.precision()) {}
+
+        ~SimulationScopeGuard() noexcept {
+            book.setOnOrderFilled(nullptr);
+            std::cout.flags(flags);
+            std::cout.precision(precision);
+        }
+    };
+
     LimitOrderBook m_book;
     const ISnapshotMapper& m_snapshotMapper;
     size_t m_snapshotIntervalEvents;
@@ -39,6 +54,7 @@ public:
      */
     std::vector<BookSnapshotDTO> runSimulation(IMarketDataGateway& gateway, uint64_t maxPrintEvents = 10, size_t maxPrintSnapshots = 10) {
         m_book.clear();
+        SimulationScopeGuard scopeGuard(m_book);
 
         if (maxPrintEvents > 0) {
             m_book.setOnOrderFilled([](const DomainEvent& order) {
@@ -53,10 +69,7 @@ public:
         uint64_t processedEvents = 0;
         std::vector<BookSnapshotDTO> snapshots;
 
-        std::ios::fmtflags savedFlags = std::cout.flags();
-        std::streamsize savedPrecision = std::cout.precision();
         std::cout << std::fixed << std::setprecision(6);
-
         auto startTime = std::chrono::steady_clock::now();
 
         while (true) {
@@ -114,8 +127,6 @@ public:
             }
         }
 
-        std::cout.flags(savedFlags);
-        std::cout.precision(savedPrecision);
         return snapshots;
     }
 

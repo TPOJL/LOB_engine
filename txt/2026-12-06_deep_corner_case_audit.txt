@@ -1,0 +1,146 @@
+================================================================================
+LOB ENGINE — DEEP CORNER-CASE, UB & EXCEPTION-SAFETY AUDIT
+Date: 2026-12-06
+Scope: All headers in include/, main.cpp, CSV parser, and matching engine core
+Stage: Pre-Plugin / Statistical Analyzer Gate Check (post-commit c3253c7)
+================================================================================
+
+Before implementing the pluggable statistical analysis layer (IAnalyzerPlugin /
+Registry), a line-by-line systems & financial safety audit was conducted across
+the entire codebase. Below is every corner case, Undefined Behavior (UB) hazard,
+and exception-safety gap identified and resolved.
+
+--------------------------------------------------------------------------------
+1. UNDEFINED BEHAVIOR & NUMERIC OVERFLOW HAZARDS (Money.hpp)
+--------------------------------------------------------------------------------
+
+1.1. Signed overflow UB on std::abs(INT64_MIN) in Money::operator<<
+     File: include/Money.hpp (line 140)
+     Bug:
+       Calling std::abs(m.m_amount) when m_amount == INT64_MIN triggers signed
+       64-bit integer overflow (Undefined Behavior in C++).
+     Fix:
+       Compute magnitude in uint64_t via two's-complement-safe conversion:
+       static_cast<uint64_t>(-(m.m_amount + 1)) + 1ULL for negative values.
+
+1.2. Floating-point to int64_t cast UB on NaN / Inf / out-of-range doubles
+     File: include/Money.hpp (fromDecimal, multiply)
+     Bug:
+       static_cast<int64_t>(std::round(x)) invokes Undefined Behavior whenever
+       x is NaN, +-Infinity, or outside [-2^63, 2^63 - 1].
+     Fix:
+       Add roundToInt64(double) validating std::isfinite(x) (throws
+       std::invalid_argument) and range [-2^63, +2^63) (throws
+       std::overflow_error).
+
+1.3. Unchecked signed int64_t overflow in Money::add, subtract, and allocate
+     File: include/Money.hpp (lines 74, 79, 109)
+     Bug:
+       - m_amount + other.m_amount and m_amount - other.m_amount could trigger
+         signed integer overflow UB near INT64_MAX / INT64_MIN.
+       - In allocate(), (m_amount * r) / totalRatio multiplied m_amount by r
+         before dividing by totalRatio, overflowing int64_t even for valid
+         institutional notional amounts when ratios are large (e.g. basis points).
+     Fix:
+       - Guard add() and subtract() with pre-operation std::numeric_limits<int64_t>
+         bounds checks throwing std::overflow_error.
+       - Decompose m_amount = q * totalRatio + rem in allocate() so each bucket
+         computes q * r + (rem * r) / totalRatio (checking overflow on rem * r),
+         eliminating avoidable intermediate multiplication overflow.
+       - Complete comparison operator set (<=, >, >=) alongside ==, !=, <.
+
+--------------------------------------------------------------------------------
+2. CSV PARSER FOOTGUNS & INPUT BOUNDARY VALIDATION (MarketDataGateway.hpp)
+--------------------------------------------------------------------------------
+
+2.1. std::strtoul / std::strtoull silent wrap-around on negative numbers
+     File: include/MarketDataGateway.hpp (lines 73, 77)
+     Bug:
+       In the C standard library, std::strtoul("-10", ...) succeeds and wraps
+       modulo ULONG_MAX, silently turning a corrupted negative volume "-10" into
+       4,294,967,286 shares (and negative orderIds into ~1.84e19).
+       Additionally, volumes exceeding UINT32_MAX silently truncated on cast,
+       and errno == ERANGE was not checked.
+     Fix:
+       Reject leading '-' signs on unsigned fields (orderId, volume), reset and
+       check errno == ERANGE on all numeric conversions, and enforce
+       volume <= UINT32_MAX.
+
+2.2. Missing validation of LOBSTER direction column & trailing characters
+     File: include/MarketDataGateway.hpp (lines 30, 35, 85-86)
+     Bug:
+       - mapLobsterEventType checked (direction == 1) ? BUY : SELL, silently
+         treating any invalid direction (e.g. 0 or 99) as SELL (or BUY for Type 4).
+       - Column 6 (direction) did not inspect *end after strtol, allowing
+         trailing garbage (e.g. "...,1EXTRA_TEXT") to pass validation.
+       - Negative or NaN/huge timestamps and negative prices were not filtered
+         at the Gateway boundary.
+     Fix:
+       - Require direction == 1 || direction == -1.
+       - Allow only optional '\r', spaces, or tabs before '\0' after column 6
+         (supporting both LF and Windows CRLF files while rejecting garbage).
+       - Require finite timestamp in [0, 1e9] seconds, rawPrice >= 0, and
+         positive price/volume for order submissions/executions (Types 1 and 4).
+
+--------------------------------------------------------------------------------
+3. MATCHING ENGINE & EVENT SOURCING CORNER CASES (LimitOrderBook.hpp)
+--------------------------------------------------------------------------------
+
+3.1. 32-bit PriceLevel::totalVolume overflow
+     File: include/LimitOrderBook.hpp (line 29)
+     Bug:
+       Individual orders hold uint32_t volume, and PriceLevel::totalVolume was
+       also uint32_t. Two large orders at the same price level (e.g. 3B + 3B)
+       wrapped totalVolume modulo 2^32, corrupting top-of-book imbalanceX.
+     Fix:
+       Upgrade PriceLevel::totalVolume to uint64_t.
+
+3.2. Self-aliasing UB in book.replay(book.eventLog())
+     File: include/LimitOrderBook.hpp (lines 212-215)
+     Bug:
+       Calling book.replay(book.eventLog()) passed a const reference to
+       book.m_eventLog and immediately called clear() -> m_eventLog.clear(),
+       wiping out the input vector before replaying a single event.
+     Fix:
+       Detect &history == &m_eventLog and copy history before calling clear().
+
+3.3. Duplicate orderId arriving as an aggressive crossing order
+     File: include/LimitOrderBook.hpp (lines 104-106, 130-132)
+     Bug:
+       Duplicate orderId replacement ran only AFTER matching and only when
+       incoming.volume > 0. If an incoming order reused an active orderId and
+       filled completely on arrival, the stale resting order with the same ID
+       remained orphaned in the book (or could self-match against the opposite
+       side).
+     Fix:
+       Validate currency first, then remove any existing order with the same
+       orderId BEFORE entering the matching loop.
+
+3.4. Strong exception safety in handleModify & mixed-currency rejections
+     File: include/LimitOrderBook.hpp (lines 148-181)
+     Bug:
+       - A price-change MODIFY with mismatched currency ("PLN" on a "USD" order)
+         or invalid negative price first called removeOrder(idxIt) (destroying
+         the resting order) before handleBuy/handleSell threw
+         CurrencyMismatchException or returned early, leaving book state
+         mutated without an eventLog entry.
+     Fix:
+       - Ignore MODIFY events with price.amount() <= 0 up front.
+       - Call validateBookCurrency(price) at the entry of handleBuy, handleSell,
+         and handleModify BEFORE any state mutation so CurrencyMismatchException
+         provides a strict strong exception guarantee (no state change on throw).
+
+--------------------------------------------------------------------------------
+4. SERVICE LAYER EXCEPTION SAFETY (MarketSimulationService.hpp)
+--------------------------------------------------------------------------------
+
+4.1. Stream flags and FillCallback leak on mid-simulation exception
+     File: include/MarketSimulationService.hpp (lines 56-119)
+     Bug:
+       If gateway.readNextEvent() or m_book.applyEvent() threw an exception,
+       std::cout flags/precision were not restored and m_book's FillCallback
+       remained attached.
+     Fix:
+       Introduce a compact RAII SimulationScopeGuard inside runSimulation()
+       that restores std::cout flags/precision and resets setOnOrderFilled(nullptr)
+       unconditionally on scope exit.

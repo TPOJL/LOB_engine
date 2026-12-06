@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <functional>
 #include <list>
 #include <map>
@@ -18,7 +19,7 @@ struct BidPriceCompare {
 /**
  * @brief Domain Model & Event Sourcing (Martin Fowler) engine for the Limit Order Book.
  * Implements price-time priority (FIFO) matching, partial fills, modifications, and cancellations
- * without any console I/O dependencies.
+ * with strong currency exception safety, 64-bit level volumes, and zero console I/O dependencies.
  */
 class LimitOrderBook {
 public:
@@ -26,7 +27,7 @@ public:
     using FillCallback = std::function<void(const DomainEvent&)>;
 
     struct PriceLevel {
-        uint32_t totalVolume = 0;
+        uint64_t totalVolume = 0;
         EventQueue orders;
     };
 
@@ -49,6 +50,14 @@ private:
     void notifyOrderFilled(const DomainEvent& order) const {
         if (m_onOrderFilled) {
             m_onOrderFilled(order);
+        }
+    }
+
+    void validateBookCurrency(const Money& price) const {
+        if (!m_bids.empty()) {
+            (void)price.compareTo(m_bids.begin()->first);
+        } else if (!m_asks.empty()) {
+            (void)price.compareTo(m_asks.begin()->first);
         }
     }
 
@@ -90,8 +99,14 @@ private:
 
     void handleBuy(DomainEvent incoming) {
         if (incoming.volume == 0 || incoming.price.amount() <= 0) return;
-        bool matchedAny = false;
+        validateBookCurrency(incoming.price);
 
+        auto existingIt = m_orderIndex.find(incoming.orderId);
+        if (existingIt != m_orderIndex.end()) {
+            removeOrder(existingIt);
+        }
+
+        bool matchedAny = false;
         while (incoming.volume > 0 && !m_asks.empty()) {
             auto bestAskIt = m_asks.begin();
             if (bestAskIt->first.greaterThan(incoming.price)) break;
@@ -103,9 +118,6 @@ private:
         if (matchedAny && incoming.volume == 0) notifyOrderFilled(incoming);
 
         if (incoming.volume > 0) {
-            auto existingIt = m_orderIndex.find(incoming.orderId);
-            if (existingIt != m_orderIndex.end()) removeOrder(existingIt);
-
             auto levelIt = m_bids.emplace(incoming.price, PriceLevel{}).first;
             levelIt->second.totalVolume += incoming.volume;
             levelIt->second.orders.push_back(incoming);
@@ -115,8 +127,14 @@ private:
 
     void handleSell(DomainEvent incoming) {
         if (incoming.volume == 0 || incoming.price.amount() <= 0) return;
-        bool matchedAny = false;
+        validateBookCurrency(incoming.price);
 
+        auto existingIt = m_orderIndex.find(incoming.orderId);
+        if (existingIt != m_orderIndex.end()) {
+            removeOrder(existingIt);
+        }
+
+        bool matchedAny = false;
         while (incoming.volume > 0 && !m_bids.empty()) {
             auto bestBidIt = m_bids.begin();
             if (incoming.price.greaterThan(bestBidIt->first)) break;
@@ -128,9 +146,6 @@ private:
         if (matchedAny && incoming.volume == 0) notifyOrderFilled(incoming);
 
         if (incoming.volume > 0) {
-            auto existingIt = m_orderIndex.find(incoming.orderId);
-            if (existingIt != m_orderIndex.end()) removeOrder(existingIt);
-
             auto levelIt = m_asks.emplace(incoming.price, PriceLevel{}).first;
             levelIt->second.totalVolume += incoming.volume;
             levelIt->second.orders.push_back(incoming);
@@ -146,11 +161,16 @@ private:
     }
 
     void handleModify(const DomainEvent& event) {
+        if (event.price.amount() <= 0) return;
+
         auto idxIt = m_orderIndex.find(event.orderId);
         if (idxIt == m_orderIndex.end()) return;
 
+        validateBookCurrency(event.price);
+
         OrderHandle& handle = idxIt->second;
         auto orderIt = handle.orderIt;
+        (void)orderIt->price.compareTo(event.price);
 
         if (event.price == orderIt->price) {
             if (event.volume == 0 || event.volume >= orderIt->volume) {
@@ -163,6 +183,11 @@ private:
                     handle.askLevel->second.totalVolume -= event.volume;
                 }
             }
+            return;
+        }
+
+        if (event.volume == 0) {
+            removeOrder(idxIt);
             return;
         }
 
@@ -208,8 +233,14 @@ public:
 
     /**
      * @brief Event Sourcing state reconstruction from a saved event log.
+     * Safe against self-aliasing when called as book.replay(book.eventLog()).
      */
     void replay(const std::vector<DomainEvent>& history) {
+        if (&history == &m_eventLog) {
+            std::vector<DomainEvent> copy = history;
+            replay(copy);
+            return;
+        }
         clear();
         for (const auto& ev : history) applyEvent(ev);
     }

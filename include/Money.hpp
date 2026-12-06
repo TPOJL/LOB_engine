@@ -2,8 +2,8 @@
 
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <ostream>
 #include <stdexcept>
 #include <string>
@@ -23,7 +23,7 @@ public:
 /**
  * @brief Money Value Object implementation based on Martin Fowler's pattern.
  * Stores fixed-point integer cents and a compact 8-byte currency buffer (16 bytes total,
- * trivially copyable, zero heap allocations on hot paths).
+ * trivially copyable, zero heap allocations, with signed 64-bit overflow guards).
  */
 class Money {
 private:
@@ -48,6 +48,19 @@ private:
         }
     }
 
+    static int64_t roundToInt64(double value) {
+        if (!std::isfinite(value)) {
+            throw std::invalid_argument("Money floating-point input must be finite");
+        }
+        double rounded = std::round(value);
+        const double minBound = -9223372036854775808.0; // exact -2^63
+        const double maxBound = 9223372036854775808.0;  // exact +2^63 (exclusive)
+        if (rounded < minBound || rounded >= maxBound) {
+            throw std::overflow_error("Money floating-point conversion overflow");
+        }
+        return static_cast<int64_t>(rounded);
+    }
+
 public:
     Money() noexcept : m_amount(0) { setCurrency("PLN"); }
 
@@ -58,8 +71,10 @@ public:
     Money(int64_t amount, const std::string& currency) noexcept : Money(amount, currency.c_str()) {}
 
     [[nodiscard]] static Money fromDecimal(double amountMajor, const char* currency = "PLN") {
-        int64_t cents = static_cast<int64_t>(std::round(amountMajor * 100.0));
-        return Money(cents, currency);
+        if (!std::isfinite(amountMajor)) {
+            throw std::invalid_argument("Money::fromDecimal amount must be finite");
+        }
+        return Money(roundToInt64(amountMajor * 100.0), currency);
     }
 
     [[nodiscard]] static Money fromDecimal(double amountMajor, const std::string& currency) {
@@ -71,17 +86,27 @@ public:
 
     [[nodiscard]] Money add(const Money& other) const {
         checkCurrency(other);
+        if ((other.m_amount > 0 && m_amount > std::numeric_limits<int64_t>::max() - other.m_amount) ||
+            (other.m_amount < 0 && m_amount < std::numeric_limits<int64_t>::min() - other.m_amount)) {
+            throw std::overflow_error("Money::add signed 64-bit overflow");
+        }
         return Money(m_amount + other.m_amount, m_currency);
     }
 
     [[nodiscard]] Money subtract(const Money& other) const {
         checkCurrency(other);
+        if ((other.m_amount < 0 && m_amount > std::numeric_limits<int64_t>::max() + other.m_amount) ||
+            (other.m_amount > 0 && m_amount < std::numeric_limits<int64_t>::min() + other.m_amount)) {
+            throw std::overflow_error("Money::subtract signed 64-bit overflow");
+        }
         return Money(m_amount - other.m_amount, m_currency);
     }
 
     [[nodiscard]] Money multiply(double factor) const {
-        int64_t newAmount = static_cast<int64_t>(std::round(static_cast<double>(m_amount) * factor));
-        return Money(newAmount, m_currency);
+        if (!std::isfinite(factor)) {
+            throw std::invalid_argument("Money::multiply factor must be finite");
+        }
+        return Money(roundToInt64(static_cast<double>(m_amount) * factor), m_currency);
     }
 
     [[nodiscard]] std::vector<Money> allocate(const std::vector<int>& ratios) const {
@@ -101,12 +126,21 @@ public:
             throw std::invalid_argument("Sum of ratios must be greater than zero");
         }
 
+        int64_t q = m_amount / totalRatio;
+        int64_t rem = m_amount % totalRatio;
         int64_t remainder = m_amount;
+
         std::vector<Money> results;
         results.reserve(ratios.size());
 
         for (int r : ratios) {
-            int64_t share = (m_amount * r) / totalRatio;
+            if (r > 0 && rem != 0) {
+                int64_t maxRem = std::numeric_limits<int64_t>::max() / r;
+                if (rem > maxRem || rem < -maxRem) {
+                    throw std::overflow_error("Money::allocate intermediate ratio overflow");
+                }
+            }
+            int64_t share = q * r + (rem * r) / totalRatio;
             results.emplace_back(share, m_currency);
             remainder -= share;
         }
@@ -135,14 +169,19 @@ public:
 
     bool operator!=(const Money& other) const noexcept { return !(*this == other); }
     bool operator<(const Money& other) const { return compareTo(other) < 0; }
+    bool operator<=(const Money& other) const { return compareTo(other) <= 0; }
+    bool operator>(const Money& other) const { return compareTo(other) > 0; }
+    bool operator>=(const Money& other) const { return compareTo(other) >= 0; }
 
     friend std::ostream& operator<<(std::ostream& os, const Money& m) {
-        int64_t absAmount = std::abs(m.m_amount);
-        int64_t major = absAmount / 100;
-        int64_t cents = absAmount % 100;
+        uint64_t absAmount = (m.m_amount < 0)
+            ? (static_cast<uint64_t>(-(m.m_amount + 1)) + 1ULL)
+            : static_cast<uint64_t>(m.m_amount);
+        uint64_t major = absAmount / 100ULL;
+        uint64_t cents = absAmount % 100ULL;
 
         if (m.m_amount < 0) os << '-';
-        os << major << '.' << (cents < 10 ? "0" : "") << cents << " " << m.m_currency;
+        os << major << '.' << (cents < 10ULL ? "0" : "") << cents << " " << m.m_currency;
         return os;
     }
 };

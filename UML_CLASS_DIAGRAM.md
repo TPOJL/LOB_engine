@@ -15,6 +15,7 @@ classDiagram
         -setCurrency(const char* curr) void
         -sameCurrency(Money other) bool
         -checkCurrency(Money other) void
+        -roundToInt64(double value)$ int64_t
         +fromDecimal(double amountMajor, const char* currency)$ Money
         +amount() int64_t
         +currency() const char*
@@ -86,6 +87,7 @@ classDiagram
         -unordered_map~uint64_t, OrderHandle~ m_orderIndex
         -FillCallback m_onOrderFilled
         -notifyOrderFilled(DomainEvent order) void
+        -validateBookCurrency(Money price) void
         -matchAtLevel(DomainEvent incoming, PriceLevel level, bool matchedAny) void
         -removeOrder(iterator idxIt) void
         -handleBuy(DomainEvent incoming) void
@@ -105,7 +107,7 @@ classDiagram
 
     class PriceLevel {
         <<Inner Struct>>
-        +uint32_t totalVolume
+        +uint64_t totalVolume
         +list~DomainEvent~ orders
     }
 
@@ -270,7 +272,7 @@ package "Input Gateway Layer" {
 
 package "Core Matching Engine" {
     struct PriceLevel {
-        + totalVolume : uint32_t
+        + totalVolume : uint64_t
         + orders : list<DomainEvent>
     }
 
@@ -280,6 +282,7 @@ package "Core Matching Engine" {
         - m_asks : map<Money, PriceLevel>
         - m_orderIndex : unordered_map<uint64_t, OrderHandle>
         - m_onOrderFilled : FillCallback
+        - validateBookCurrency(price : const Money&) : void
         - matchAtLevel(incoming : DomainEvent&, level : PriceLevel&, matchedAny : bool&) : void
         + setOnOrderFilled(callback : FillCallback) : void
         + clear() : void

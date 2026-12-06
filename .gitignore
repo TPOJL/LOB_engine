@@ -27,6 +27,7 @@ secrets.txt
 *.DS_Store
 
 # Agent local configurations
+AGENTS.md
 .agents/
 .agent/
 _agents/

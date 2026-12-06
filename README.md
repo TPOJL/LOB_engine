@@ -10,9 +10,9 @@ Developed as part of quantitative and statistical market microstructure research
 
 * **Strict Price-Time Priority (FIFO) Matching Engine:** Full support for passive limit order queuing, aggressive spread-crossing sweeps across multiple price levels with strict limit price protection, partial fills, in-place volume reductions (preserving FIFO queue rank), price-level modifications (including crossing modifies), cancellations, and exception-safe Event Sourcing replay.
 * **$O(1)$ Order Lifecycle & Top-of-Book Metrics:** Iterator-caching hash index (`std::unordered_map<uint64_t, OrderHandle>`) enables $O(1)$ order cancellation, $O(1)$ in-place modification, and $O(1)$ top-of-book aggregated volume retrieval without scanning order queues.
-* **Compact 16-Byte Zero-Allocation `Money` Value Object:** Martin Fowler's `Money` pattern implemented with `int64_t` fixed-point cents and a fixed `char[8]` currency buffer (`sizeof(Money) == 16`, trivially copyable, zero heap allocations, fast `memcmp` currency checks inside red-black tree lookups).
-* **High-Throughput Single-Threaded Ingestion:** Custom pointer-based CSV parser (`std::strtod` / `std::strtoll` over a pre-reserved line buffer) processes **665,149 NASDAQ LOBSTER events in ~125 ms (~5.3M events/sec under `-O3`)**, automatically reconstructing aggressive spread-crossing orders from execution messages (`Type 4`).
-* **Zero-I/O Domain Model & Enterprise Architecture (Martin Fowler's PoEAA):** Complete separation across gateways, domain models (`FillCallback` instead of `<iostream>`), snapshot mappers (with unlabelled tail trimming), DTOs, and application service layers.
+* **Compact 16-Byte Overflow-Safe `Money` Value Object:** Martin Fowler's `Money` pattern implemented with `int64_t` fixed-point cents, signed 64-bit / `NaN` / `INT64_MIN` overflow guards, and a fixed `char[8]` currency buffer (`sizeof(Money) == 16`, trivially copyable, zero heap allocations).
+* **High-Throughput Single-Threaded Performance:** Processes **665,149 NASDAQ LOBSTER events at ~5.4M events/sec end-to-end** (CSV ingestion + FIFO matching + snapshot extraction) and **~18.7M events/sec in-memory** (~53 ns mean / **~125 ns p99** per-event latency under `-O3`), automatically reconstructing aggressive spread-crossing orders (`Type 4`).
+* **Strong Exception Safety & Zero-I/O Domain Model (Martin Fowler's PoEAA):** Complete isolation across gateways, domain models (`FillCallback`, 64-bit `PriceLevel::totalVolume`, self-aliasing-safe `replay()`), snapshot mappers (with unlabelled tail trimming), DTOs, and RAII-guarded application service layers.
 * **Release-Safe Self-Tests & Sanitizer Verification:** Comprehensive invariant-checked test suite (`SelfTestService` using always-active `require()` checks safe under `-DNDEBUG`), verified warning-free (`-Wall -Wextra -Werror`) under **AddressSanitizer (ASan)** and **UndefinedBehaviorSanitizer (UBSan)**.
 
 ---
@@ -191,7 +191,9 @@ LOB_engine/
 │   ├── MarketSimulationService.hpp  # Service Layer coordinating simulation pipeline
 │   └── SelfTestService.hpp          # Release-safe Diagnostic Service Layer & invariant checks
 ├── txt/
-│   └── 2026-12-01_pre_refactoring_code_audit.txt  # Engineering code audit notes
+│   ├── 2026-12-01_pre_refactoring_code_audit.txt  # Pre-refactoring code audit
+│   └── 2026-12-06_deep_corner_case_audit.txt      # UB, overflow & corner-case audit
+├── AGENTS.md                        # Architectural & multi-mode verification rules
 ├── main.cpp                         # Minimal application entry point
 ├── UML_CLASS_DIAGRAM.md             # Full Mermaid & PlantUML class diagrams
 └── README.md
@@ -219,16 +221,16 @@ clang++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -g -Iinclu
 ### Sample Output (LOBSTER NASDAQ MSFT Dataset, Release `-O3`)
 ```text
 === 1. Money Value Object Tests ===
-Money arithmetic, exact allocation & guards: PASSED
+Money arithmetic, exact allocation, overflow & NaN/INT64_MIN guards: PASSED
 
 === 2. DomainEvent & MarketDataGateway Tests ===
-DomainEvent Special Cases, CSV parsing & Type 4 re-indexing: PASSED
+DomainEvent Special Cases, CSV boundary validation & Type 4 re-indexing: PASSED
 
 === 3. LimitOrderBook Matching Engine & Invariants Tests ===
-FIFO, Sweeps, Price Protection, Modify/Cancel, Callbacks & Replay: PASSED
+FIFO, Sweeps, 64-bit Volumes, Duplicate IDs, Exception Safety & Self-Replay: PASSED
 
 === 4. BookSnapshotMapper & MarketSimulationService Tests ===
-Snapshot Mapper, Horizon Trimming & Simulation Service Layer: PASSED
+Snapshot Mapper, Horizon Trimming & RAII Simulation Service Layer: PASSED
 
 === LOBSTER MarketSimulationService (Service Layer) ===
 Reading from: ../MSFT_data/MSFT_message.csv

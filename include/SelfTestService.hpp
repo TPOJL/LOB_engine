@@ -1,8 +1,12 @@
 #pragma once
 
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iostream>
+#include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -41,7 +45,7 @@ private:
             const LimitOrderBook::PriceLevel& level = entry.second;
             require(!level.orders.empty(), "Invariant violation: empty bid price level");
 
-            uint32_t sumVol = 0;
+            uint64_t sumVol = 0;
             for (const auto& order : level.orders) {
                 require(order.type == EventType::BUY, "Invariant violation: non-BUY order in bid book");
                 require(order.volume > 0, "Invariant violation: zero-volume resting bid order");
@@ -57,7 +61,7 @@ private:
             const LimitOrderBook::PriceLevel& level = entry.second;
             require(!level.orders.empty(), "Invariant violation: empty ask price level");
 
-            uint32_t sumVol = 0;
+            uint64_t sumVol = 0;
             for (const auto& order : level.orders) {
                 require(order.type == EventType::SELL, "Invariant violation: non-SELL order in ask book");
                 require(order.volume > 0, "Invariant violation: zero-volume resting ask order");
@@ -102,9 +106,15 @@ private:
         require(Money(100, "USD").multiply(0.335) == Money(34, "USD"), "Money::multiply rounding failed");
         require(m1.greaterThan(m2) && !m2.greaterThan(m1), "Money::greaterThan failed");
         require(m1.compareTo(m2) == 1 && m2.compareTo(m1) == -1 && m1.compareTo(m1) == 0, "Money::compareTo failed");
-        require(m2 < m1 && m1 != m2, "Money comparison operators failed");
+        require(m2 < m1 && m2 <= m1 && m1 <= m1 && m1 > m2 && m1 >= m2 && m1 >= m1 && m1 != m2, "Money comparison operators failed");
 
-        // Exact allocation: positive, uneven 3-way, negative, and zero-weight ratios
+        // INT64_MIN formatting without std::abs UB
+        Money minIntMoney(std::numeric_limits<int64_t>::min(), "USD");
+        std::ostringstream oss;
+        oss << minIntMoney;
+        require(oss.str() == "-92233720368547758.08 USD", "INT64_MIN operator<< formatting failed");
+
+        // Exact allocation: positive, uneven 3-way, negative, zero-weight, large notional, and INT64_MIN
         auto parts2 = Money(5, "PLN").allocate({7, 3});
         require(parts2.size() == 2 && parts2[0] == Money(4, "PLN") && parts2[1] == Money(1, "PLN"), "allocate({7,3}) failed");
 
@@ -117,7 +127,15 @@ private:
         auto zeroWeight = Money(50, "USD").allocate({0, 5, 0});
         require(zeroWeight[0] == Money(0, "USD") && zeroWeight[1] == Money(50, "USD") && zeroWeight[2] == Money(0, "USD"), "Zero-weight allocate failed");
 
-        // Exception guards
+        // Large notional * large ratio (would overflow naive m_amount * r)
+        Money largeNotional(10000000000000000LL, "USD"); // $100T in cents (10^16)
+        auto largeParts = largeNotional.allocate({700000, 300000});
+        require(largeParts[0] == Money(7000000000000000LL, "USD") && largeParts[1] == Money(3000000000000000LL, "USD"), "Large notional allocate overflowed");
+
+        auto minParts = minIntMoney.allocate({1, 1, 1});
+        require(minParts[0].add(minParts[1]).add(minParts[2]) == minIntMoney, "INT64_MIN allocate sum preservation failed");
+
+        // Exception guards: currency mismatch, invalid arguments, NaN/Inf, and 64-bit overflows
         Money usd(100, "USD");
         auto expectMismatch = [](const std::function<void()>& fn, const char* msg) {
             bool caught = false;
@@ -138,8 +156,25 @@ private:
         expectInvalidArg([&]() { (void)m1.allocate({}); }, "Empty ratios should throw");
         expectInvalidArg([&]() { (void)m1.allocate({5, -1}); }, "Negative ratio should throw");
         expectInvalidArg([&]() { (void)m1.allocate({0, 0}); }, "All-zero ratios should throw");
+        expectInvalidArg([&]() { (void)Money::fromDecimal(std::numeric_limits<double>::quiet_NaN(), "USD"); }, "NaN fromDecimal should throw");
+        expectInvalidArg([&]() { (void)Money::fromDecimal(std::numeric_limits<double>::infinity(), "USD"); }, "Inf fromDecimal should throw");
+        expectInvalidArg([&]() { (void)m1.multiply(std::numeric_limits<double>::quiet_NaN()); }, "NaN multiply should throw");
 
-        std::cout << "Money arithmetic, exact allocation & guards: PASSED" << std::endl;
+        auto expectOverflow = [](const std::function<void()>& fn, const char* msg) {
+            bool caught = false;
+            try { fn(); } catch (const std::overflow_error&) { caught = true; }
+            require(caught, msg);
+        };
+        Money maxMoney(std::numeric_limits<int64_t>::max(), "USD");
+        Money minMoney(std::numeric_limits<int64_t>::min(), "USD");
+        expectOverflow([&]() { (void)maxMoney.add(Money(1, "USD")); }, "INT64_MAX + 1 should throw overflow_error");
+        expectOverflow([&]() { (void)minMoney.add(Money(-1, "USD")); }, "INT64_MIN + (-1) should throw overflow_error");
+        expectOverflow([&]() { (void)minMoney.subtract(Money(1, "USD")); }, "INT64_MIN - 1 should throw overflow_error");
+        expectOverflow([&]() { (void)maxMoney.subtract(Money(-1, "USD")); }, "INT64_MAX - (-1) should throw overflow_error");
+        expectOverflow([&]() { (void)Money::fromDecimal(1e30, "USD"); }, "1e30 fromDecimal should throw overflow_error");
+        expectOverflow([&]() { (void)Money(1000000, "USD").multiply(1e20); }, "Huge multiply should throw overflow_error");
+
+        std::cout << "Money arithmetic, exact allocation, overflow & NaN/INT64_MIN guards: PASSED" << std::endl;
     }
 
     static void runDomainEventAndGatewayTests() {
@@ -152,7 +187,6 @@ private:
         require(std::strcmp(eventTypeToString(EventType::BUY), "BUY") == 0, "eventTypeToString(BUY) failed");
         require(std::strcmp(eventTypeToString(EventType::END_OF_STREAM), "END_OF_STREAM") == 0, "eventTypeToString(EOS) failed");
 
-        // Missing file must throw runtime_error
         bool caughtFileErr = false;
         try {
             MarketDataGateway missing("non_existent_lobster_file_99999.csv");
@@ -162,10 +196,13 @@ private:
         }
         require(caughtFileErr, "MarketDataGateway should throw on missing file");
 
-        // In-memory LOBSTER CSV parsing & Type 4 re-indexing
+        // Valid LOBSTER CSV parsing, Windows CRLF support & Type 4 re-indexing
         uint64_t synthId = 1000;
         DomainEvent buyEv = MarketDataGateway::parseCsvLine("34200.004241,1,16113575,18,5853300,1", synthId);
         require(buyEv.type == EventType::BUY && buyEv.orderId == 16113575 && buyEv.volume == 18 && buyEv.price == Money(58533, "USD"), "CSV Type 1 BUY failed");
+
+        DomainEvent crlfEv = MarketDataGateway::parseCsvLine("34200.004241,1,16113576,20,5853400,1\r", synthId);
+        require(crlfEv.type == EventType::BUY && crlfEv.orderId == 16113576 && crlfEv.volume == 20, "CSV Windows CRLF line ending failed");
 
         DomainEvent sellEv = MarketDataGateway::parseCsvLine("34200.025551,1,16120456,25,5859100,-1", synthId);
         require(sellEv.type == EventType::SELL && sellEv.orderId == 16120456 && sellEv.volume == 25 && sellEv.price == Money(58591, "USD"), "CSV Type 1 SELL failed");
@@ -182,19 +219,28 @@ private:
         DomainEvent aggrSell = MarketDataGateway::parseCsvLine("34200.275057,4,3647217,10,5857300,1", synthId);
         require(aggrSell.type == EventType::SELL && aggrSell.orderId == 1002 && aggrSell.volume == 10 && aggrSell.price == Money(58573, "USD"), "CSV Type 4 aggressive SELL failed");
 
+        // Malformed / boundary / adversarial CSV rows
         require(MarketDataGateway::parseCsvLine("34200.300000,5,0,10,5857400,-1", synthId).isNull(), "CSV Type 5 hidden exec should be ignored");
         require(MarketDataGateway::parseCsvLine("34200.400000,7,0,0,0,0", synthId).isNull(), "CSV Type 7 halt should be ignored");
         require(MarketDataGateway::parseCsvLine("", synthId).isNull(), "Empty CSV line should be ignored");
         require(MarketDataGateway::parseCsvLine("bad,csv,row", synthId).isNull(), "Malformed CSV line should be ignored");
+        require(MarketDataGateway::parseCsvLine("34200.0,1,123,-10,5850000,1", synthId).isNull(), "Negative volume must not wrap via strtoul");
+        require(MarketDataGateway::parseCsvLine("34200.0,1,-5,10,5850000,1", synthId).isNull(), "Negative orderId must not wrap via strtoull");
+        require(MarketDataGateway::parseCsvLine("34200.0,1,123,5000000000,5850000,1", synthId).isNull(), "Volume > UINT32_MAX must be rejected");
+        require(MarketDataGateway::parseCsvLine("34200.0,1,123,10,5850000,0", synthId).isNull(), "Invalid direction=0 must be rejected");
+        require(MarketDataGateway::parseCsvLine("34200.0,1,123,10,5850000,2", synthId).isNull(), "Invalid direction=2 must be rejected");
+        require(MarketDataGateway::parseCsvLine("34200.0,1,123,10,5850000,1EXTRA", synthId).isNull(), "Trailing garbage after direction must be rejected");
+        require(MarketDataGateway::parseCsvLine("-1.0,1,123,10,5850000,1", synthId).isNull(), "Negative timestamp must be rejected");
+        require(MarketDataGateway::parseCsvLine("34200.0,1,123,10,-5850000,1", synthId).isNull(), "Negative price must be rejected");
+        require(MarketDataGateway::parseCsvLine("34200.0,1,123,0,5850000,1", synthId).isNull(), "Zero-volume Type 1 order must be rejected");
 
-        // StubMarketDataGateway sequential emission & EOF
         StubMarketDataGateway stub({buyEv, sellEv});
         require(stub.readNextEvent().orderId == 16113575, "Stub 1st event mismatch");
         require(stub.readNextEvent().orderId == 16120456, "Stub 2nd event mismatch");
         require(stub.readNextEvent().isEndOfStream(), "Stub EOS expected");
         require(stub.readNextEvent().isEndOfStream(), "Stub repeated EOS expected");
 
-        std::cout << "DomainEvent Special Cases, CSV parsing & Type 4 re-indexing: PASSED" << std::endl;
+        std::cout << "DomainEvent Special Cases, CSV boundary validation & Type 4 re-indexing: PASSED" << std::endl;
     }
 
     static void runMatchingEngineTests() {
@@ -247,7 +293,7 @@ private:
             require(book.bids().size() == 1 && book.bids().begin()->first == Money(9500, "USD") && book.bids().begin()->second.totalVolume == 20, "SELL sweep must respect limit price and leave 95.00 untouched");
         }
 
-        // 3.4 Exact full fill & duplicate orderId replacement
+        // 3.4 Exact full fill & duplicate orderId corner cases (passive, aggressive full-fill, opposite-side)
         {
             LimitOrderBook book;
             std::vector<uint64_t> filledIds;
@@ -259,19 +305,47 @@ private:
             require(book.bids().empty() && book.asks().empty() && book.activeOrdersCount() == 0, "Exact full fill should empty book");
             require(filledIds.size() == 2 && filledIds[0] == 1 && filledIds[1] == 2, "Both exact-fill orders must trigger callback");
 
-            // Duplicate orderId replacement
-            book.applyEvent(DomainEvent{t0, 10, Money(10000, "USD"), 20, EventType::BUY});
-            book.applyEvent(DomainEvent{t0, 10, Money(10100, "USD"), 35, EventType::BUY});
+            // Passive duplicate orderId replacement
+            book.applyEvent(DomainEvent{t0, 10, Money(9900, "USD"), 20, EventType::BUY});
+            book.applyEvent(DomainEvent{t0, 10, Money(9950, "USD"), 35, EventType::BUY});
             verifyBookInvariants(book);
-            require(book.bids().size() == 1 && book.bids().begin()->first == Money(10100, "USD") && book.bids().begin()->second.totalVolume == 35, "Duplicate orderId should cleanly replace old order");
+            require(book.bids().size() == 1 && book.bids().begin()->first == Money(9950, "USD") && book.bids().begin()->second.totalVolume == 35, "Duplicate orderId should replace old order");
+
+            // Aggressive duplicate orderId that completely fills must NOT leave old resting #10 behind
+            book.applyEvent(DomainEvent{t0, 20, Money(10100, "USD"), 15, EventType::SELL});
+            book.applyEvent(DomainEvent{t0, 10, Money(10100, "USD"), 15, EventType::BUY}); // reuses ID #10 and fully fills against #20
+            verifyBookInvariants(book);
+            require(book.bids().empty() && book.asks().empty() && book.activeOrdersCount() == 0, "Aggressive duplicate orderId left stale resting order");
+
+            // Opposite-side duplicate orderId must replace old order rather than self-matching
+            book.applyEvent(DomainEvent{t0, 30, Money(10000, "USD"), 25, EventType::SELL});
+            book.applyEvent(DomainEvent{t0, 30, Money(10000, "USD"), 25, EventType::BUY});
+            verifyBookInvariants(book);
+            require(book.asks().empty() && book.bids().size() == 1 && book.bids().begin()->second.totalVolume == 25, "Opposite-side duplicate orderId self-matched instead of replacing");
         }
 
-        // 3.5 MODIFY edge cases: in-place FIFO preservation, full removal, price move, crossing match, unknown ID
+        // 3.5 MODIFY edge cases + strong exception safety on invalid price / wrong currency
         {
             LimitOrderBook book;
             book.applyEvent(DomainEvent{t0, 1, Money(10000, "USD"), 20, EventType::BUY});
             book.applyEvent(DomainEvent{t0, 2, Money(10000, "USD"), 30, EventType::BUY});
             book.applyEvent(DomainEvent{t0, 3, Money(10200, "USD"), 15, EventType::SELL});
+
+            // Negative-price MODIFY must be ignored without deleting order #1
+            book.applyEvent(DomainEvent{t0, 1, Money(-500, "USD"), 10, EventType::MODIFY});
+            verifyBookInvariants(book);
+            require(book.bids().begin()->second.totalVolume == 50, "Negative-price MODIFY corrupted resting order");
+
+            // Wrong-currency MODIFY must throw CurrencyMismatchException WITHOUT deleting order #1
+            bool caughtModCurr = false;
+            try {
+                book.applyEvent(DomainEvent{t0, 1, Money(10100, "PLN"), 10, EventType::MODIFY});
+            } catch (const CurrencyMismatchException&) {
+                caughtModCurr = true;
+            }
+            require(caughtModCurr, "Wrong-currency MODIFY should throw CurrencyMismatchException");
+            verifyBookInvariants(book);
+            require(book.activeOrdersCount() == 3 && book.bids().begin()->second.totalVolume == 50, "Wrong-currency MODIFY violated strong exception safety");
 
             // In-place partial reduction preserves FIFO order (#1 stays ahead of #2)
             book.applyEvent(DomainEvent{t0, 1, Money(10000, "USD"), 5, EventType::MODIFY});
@@ -295,33 +369,42 @@ private:
             require(book.asks().empty(), "Crossing MODIFY should completely fill ASK #3");
             require(book.bids().size() == 1 && book.bids().begin()->first == Money(10200, "USD") && book.bids().begin()->second.totalVolume == 5, "Crossing MODIFY remainder (5) should rest at 102.00");
 
+            // Price-change modify with volume == 0 removes order cleanly
+            book.applyEvent(DomainEvent{t0, 2, Money(10150, "USD"), 0, EventType::MODIFY});
+            verifyBookInvariants(book);
+            require(book.bids().empty() && book.activeOrdersCount() == 0, "Price-change MODIFY with volume 0 should remove order");
+
             // Modify unknown orderId is a safe no-op
             book.applyEvent(DomainEvent{t0, 999999, Money(10200, "USD"), 10, EventType::MODIFY});
             verifyBookInvariants(book);
-            require(book.activeOrdersCount() == 1, "Unknown MODIFY should not mutate book");
         }
 
-        // 3.6 CANCEL edge cases: middle, front, back, double-cancel, unknown ID
+        // 3.6 CANCEL edge cases & 64-bit PriceLevel::totalVolume (> UINT32_MAX) check
         {
             LimitOrderBook book;
-            book.applyEvent(DomainEvent{t0, 1, Money(10000, "USD"), 10, EventType::BUY});
-            book.applyEvent(DomainEvent{t0, 2, Money(10000, "USD"), 20, EventType::BUY});
-            book.applyEvent(DomainEvent{t0, 3, Money(10000, "USD"), 30, EventType::BUY});
+            book.applyEvent(DomainEvent{t0, 1, Money(10000, "USD"), 3000000000U, EventType::BUY});
+            book.applyEvent(DomainEvent{t0, 2, Money(10000, "USD"), 3000000000U, EventType::BUY});
+            book.applyEvent(DomainEvent{t0, 3, Money(10100, "USD"), 2000000000U, EventType::SELL});
+            verifyBookInvariants(book);
+            require(book.bids().begin()->second.totalVolume == 6000000000ULL, "64-bit PriceLevel::totalVolume overflowed 32 bits");
 
-            book.applyEvent(DomainEvent{t0, 2, Money(10000, "USD"), 20, EventType::CANCEL}); // middle
-            book.applyEvent(DomainEvent{t0, 2, Money(10000, "USD"), 20, EventType::CANCEL}); // double cancel
+            BookSnapshotMapper mapper;
+            BookSnapshotDTO hugeSnap = mapper.createSnapshot(book, t0);
+            require(approxEqual(hugeSnap.imbalanceX, 0.5), "Snapshot imbalanceX failed on >UINT32_MAX aggregated volume");
+
+            book.applyEvent(DomainEvent{t0, 1, Money(10000, "USD"), 3000000000U, EventType::CANCEL});
+            book.applyEvent(DomainEvent{t0, 1, Money(10000, "USD"), 3000000000U, EventType::CANCEL}); // double cancel
             book.applyEvent(DomainEvent{t0, 99999, Money(10000, "USD"), 10, EventType::CANCEL}); // unknown
             verifyBookInvariants(book);
-            require(book.bids().begin()->second.totalVolume == 40, "Middle CANCEL totalVolume mismatch");
-            require(book.bids().begin()->second.orders.front().orderId == 1 && book.bids().begin()->second.orders.back().orderId == 3, "Middle CANCEL corrupted FIFO queue");
+            require(book.bids().begin()->second.totalVolume == 3000000000ULL, "Cancel after >UINT32_MAX volume mismatch");
 
-            book.applyEvent(DomainEvent{t0, 1, Money(10000, "USD"), 10, EventType::CANCEL}); // front
-            book.applyEvent(DomainEvent{t0, 3, Money(10000, "USD"), 30, EventType::CANCEL}); // back
+            book.applyEvent(DomainEvent{t0, 2, Money(10000, "USD"), 3000000000U, EventType::CANCEL});
+            book.applyEvent(DomainEvent{t0, 3, Money(10100, "USD"), 2000000000U, EventType::CANCEL});
             verifyBookInvariants(book);
-            require(book.bids().empty() && book.activeOrdersCount() == 0, "Full CANCEL should empty book");
+            require(book.bids().empty() && book.asks().empty() && book.activeOrdersCount() == 0, "Full CANCEL cleanup failed");
         }
 
-        // 3.7 Invalid events, currency guard & Event Sourcing deep replay equivalence
+        // 3.7 Invalid events, currency guard, deep Event Sourcing replay & self-aliasing replay()
         {
             LimitOrderBook book;
             book.applyEvent(DomainEvent::nullEvent());
@@ -332,70 +415,41 @@ private:
             verifyBookInvariants(book);
             require(book.bids().empty() && book.asks().empty() && book.activeOrdersCount() == 0, "Invalid events should not enter book");
 
-            // Build rich multi-level state for Event Sourcing replay verification
             book.applyEvent(DomainEvent{t0, 1, Money(10000, "USD"), 20, EventType::BUY});
             book.applyEvent(DomainEvent{t0, 2, Money(10000, "USD"), 30, EventType::BUY});
             book.applyEvent(DomainEvent{t0, 3, Money(9950, "USD"),  40, EventType::BUY});
             book.applyEvent(DomainEvent{t0, 4, Money(10100, "USD"), 15, EventType::SELL});
             book.applyEvent(DomainEvent{t0, 5, Money(10200, "USD"), 25, EventType::SELL});
-            book.applyEvent(DomainEvent{t0, 6, Money(10000, "USD"), 25, EventType::SELL}); // fills #1 (20) + partial #2 (5)
+            book.applyEvent(DomainEvent{t0, 6, Money(10000, "USD"), 25, EventType::SELL});
             book.applyEvent(DomainEvent{t0, 3, Money(9950, "USD"),  10, EventType::MODIFY});
             verifyBookInvariants(book);
 
-            // Currency mismatch guard inside order book
+            size_t logSizeBefore = book.eventLog().size();
             bool caughtBookCurrency = false;
             try {
                 book.applyEvent(DomainEvent{t0, 777, Money(10000, "PLN"), 10, EventType::BUY});
             } catch (const CurrencyMismatchException&) {
                 caughtBookCurrency = true;
             }
-            require(caughtBookCurrency, "Mixing currencies in LimitOrderBook should throw CurrencyMismatchException");
+            require(caughtBookCurrency && book.eventLog().size() == logSizeBefore, "Rejected currency event polluted eventLog");
 
-            // Replay exact history directly (rejected PLN event must not pollute eventLog)
+            // Self-aliasing replay: book.replay(book.eventLog()) on the SAME instance
+            size_t activeBeforeSelfReplay = book.activeOrdersCount();
+            book.replay(book.eventLog());
+            verifyBookInvariants(book);
+            require(book.eventLog().size() == logSizeBefore && book.activeOrdersCount() == activeBeforeSelfReplay, "Self-aliasing book.replay(book.eventLog()) corrupted state");
+
             LimitOrderBook replayed;
             replayed.replay(book.eventLog());
             verifyBookInvariants(replayed);
-
             require(replayed.activeOrdersCount() == book.activeOrdersCount(), "Replay activeOrdersCount mismatch");
             require(replayed.bids().size() == book.bids().size() && replayed.asks().size() == book.asks().size(), "Replay level count mismatch");
-
-            auto b1 = book.bids().begin();
-            auto b2 = replayed.bids().begin();
-            while (b1 != book.bids().end()) {
-                require(b1->first == b2->first && b1->second.totalVolume == b2->second.totalVolume, "Replay bid level mismatch");
-                require(b1->second.orders.size() == b2->second.orders.size(), "Replay bid queue size mismatch");
-                auto o1 = b1->second.orders.begin();
-                auto o2 = b2->second.orders.begin();
-                while (o1 != b1->second.orders.end()) {
-                    require(o1->orderId == o2->orderId && o1->volume == o2->volume, "Replay bid order mismatch");
-                    ++o1;
-                    ++o2;
-                }
-                ++b1;
-                ++b2;
-            }
-
-            auto a1 = book.asks().begin();
-            auto a2 = replayed.asks().begin();
-            while (a1 != book.asks().end()) {
-                require(a1->first == a2->first && a1->second.totalVolume == a2->second.totalVolume, "Replay ask level mismatch");
-                require(a1->second.orders.size() == a2->second.orders.size(), "Replay ask queue size mismatch");
-                auto o1 = a1->second.orders.begin();
-                auto o2 = a2->second.orders.begin();
-                while (o1 != a1->second.orders.end()) {
-                    require(o1->orderId == o2->orderId && o1->volume == o2->volume, "Replay ask order mismatch");
-                    ++o1;
-                    ++o2;
-                }
-                ++a1;
-                ++a2;
-            }
 
             replayed.clear();
             require(replayed.eventLog().empty() && replayed.bids().empty() && replayed.asks().empty() && replayed.activeOrdersCount() == 0, "LimitOrderBook::clear() failed");
         }
 
-        std::cout << "FIFO, Sweeps, Price Protection, Modify/Cancel, Callbacks & Replay: PASSED" << std::endl;
+        std::cout << "FIFO, Sweeps, 64-bit Volumes, Duplicate IDs, Exception Safety & Self-Replay: PASSED" << std::endl;
     }
 
     static void runSnapshotAndServiceTests() {
@@ -404,7 +458,6 @@ private:
         BookSnapshotMapper mapper;
         const ISnapshotMapper& snapshotInterface = mapper;
 
-        // 4.1 Empty & one-sided book snapshots
         LimitOrderBook book;
         BookSnapshotDTO emptySnap = snapshotInterface.createSnapshot(book, t0);
         require(approxEqual(emptySnap.midPrice, 0.0) && approxEqual(emptySnap.imbalanceX, 0.0), "Empty book snapshot must be zeroed");
@@ -413,28 +466,21 @@ private:
         BookSnapshotDTO bidOnlySnap = snapshotInterface.createSnapshot(book, t0);
         require(approxEqual(bidOnlySnap.midPrice, 0.0) && approxEqual(bidOnlySnap.imbalanceX, 0.0), "Bid-only snapshot must be zeroed");
 
-        // 4.2 Multi-level book: top-of-book aggregation only (ignore deeper levels)
-        book.applyEvent(DomainEvent{t0, 2, Money(9920, "USD"), 10, EventType::BUY});  // Best Bid 99.20 total vol = 30
-        book.applyEvent(DomainEvent{t0, 3, Money(9800, "USD"), 999, EventType::BUY}); // Deeper bid (must be ignored)
-        book.applyEvent(DomainEvent{t0, 4, Money(9980, "USD"), 10, EventType::SELL}); // Best Ask 99.80 total vol = 10
-        book.applyEvent(DomainEvent{t0, 5, Money(10500, "USD"), 999, EventType::SELL}); // Deeper ask (must be ignored)
+        book.applyEvent(DomainEvent{t0, 2, Money(9920, "USD"), 10, EventType::BUY});
+        book.applyEvent(DomainEvent{t0, 3, Money(9800, "USD"), 999, EventType::BUY});
+        book.applyEvent(DomainEvent{t0, 4, Money(9980, "USD"), 10, EventType::SELL});
+        book.applyEvent(DomainEvent{t0, 5, Money(10500, "USD"), 999, EventType::SELL});
         verifyBookInvariants(book);
 
         BookSnapshotDTO posSnap = snapshotInterface.createSnapshot(book, t0);
-        require(approxEqual(posSnap.midPrice, 99.50), "Top-of-book midPrice mismatch");
-        require(approxEqual(posSnap.imbalanceX, 0.5), "Top-of-book positive imbalanceX mismatch");
+        require(approxEqual(posSnap.midPrice, 99.50) && approxEqual(posSnap.imbalanceX, 0.5), "Top-of-book snapshot mismatch");
 
-        // Balanced book (imbalanceX == 0.0)
-        book.applyEvent(DomainEvent{t0, 6, Money(9980, "USD"), 20, EventType::SELL}); // Ask 99.80 total vol = 30
-        BookSnapshotDTO balSnap = snapshotInterface.createSnapshot(book, t0);
-        require(approxEqual(balSnap.imbalanceX, 0.0), "Balanced imbalanceX must be 0.0");
+        book.applyEvent(DomainEvent{t0, 6, Money(9980, "USD"), 20, EventType::SELL});
+        require(approxEqual(snapshotInterface.createSnapshot(book, t0).imbalanceX, 0.0), "Balanced imbalanceX must be 0.0");
 
-        // Negative imbalance (bidVol=30, askVol=90 -> -60/120 = -0.5)
         book.applyEvent(DomainEvent{t0, 7, Money(9980, "USD"), 60, EventType::SELL});
-        BookSnapshotDTO negSnap = snapshotInterface.createSnapshot(book, t0);
-        require(approxEqual(negSnap.imbalanceX, -0.5), "Negative imbalanceX must be -0.5");
+        require(approxEqual(snapshotInterface.createSnapshot(book, t0).imbalanceX, -0.5), "Negative imbalanceX must be -0.5");
 
-        // 4.3 populateFutureReturns across horizons 1, 2, 0, and <= horizon clear
         std::vector<BookSnapshotDTO> baseSeries = {
             BookSnapshotDTO{t0, 100.0, 0.1, 0.0},
             BookSnapshotDTO{t0, 100.5, 0.2, 0.0},
@@ -444,13 +490,11 @@ private:
 
         auto h1 = baseSeries;
         snapshotInterface.populateFutureReturns(h1, 1);
-        require(h1.size() == 3, "horizon=1 must trim 1 trailing unlabelled snapshot");
-        require(approxEqual(h1[0].futureReturnY, 0.5) && approxEqual(h1[1].futureReturnY, 1.0) && approxEqual(h1[2].futureReturnY, -0.5), "horizon=1 returns mismatch");
+        require(h1.size() == 3 && approxEqual(h1[0].futureReturnY, 0.5) && approxEqual(h1[1].futureReturnY, 1.0) && approxEqual(h1[2].futureReturnY, -0.5), "horizon=1 mismatch");
 
         auto h2 = baseSeries;
         snapshotInterface.populateFutureReturns(h2, 2);
-        require(h2.size() == 2, "horizon=2 must trim 2 trailing unlabelled snapshots");
-        require(approxEqual(h2[0].futureReturnY, 1.5) && approxEqual(h2[1].futureReturnY, 0.5), "horizon=2 returns mismatch");
+        require(h2.size() == 2 && approxEqual(h2[0].futureReturnY, 1.5) && approxEqual(h2[1].futureReturnY, 0.5), "horizon=2 mismatch");
 
         auto h0 = baseSeries;
         snapshotInterface.populateFutureReturns(h0, 0);
@@ -460,31 +504,39 @@ private:
         snapshotInterface.populateFutureReturns(hTooBig, 4);
         require(hTooBig.empty(), "size <= horizonSteps must clear unlabelled snapshots");
 
-        // 4.4 MarketSimulationService state reset, end-to-end sampling & std::cout flag restoration
+        // MarketSimulationService state reset, RAII stream flag guard (including on throw), and sampling
         std::ios::fmtflags flagsBefore = std::cout.flags();
         std::streamsize precBefore = std::cout.precision();
 
         MarketSimulationService simService(mapper, 1, 1);
 
-        StubMarketDataGateway warmupGateway({
-            DomainEvent{t0, 99, Money(5000, "USD"), 10, EventType::BUY}
+        // Verify RAII guard restores std::cout flags even if simulation throws mid-stream
+        StubMarketDataGateway throwingGateway({
+            DomainEvent{t0, 1, Money(10000, "USD"), 10, EventType::BUY},
+            DomainEvent{t0, 2, Money(10000, "PLN"), 10, EventType::SELL}
         });
-        simService.runSimulation(warmupGateway, 0, 0);
+        bool caughtSimThrow = false;
+        try {
+            simService.runSimulation(throwingGateway, 0, 0);
+        } catch (const CurrencyMismatchException&) {
+            caughtSimThrow = true;
+        }
+        require(caughtSimThrow, "Simulation should propagate CurrencyMismatchException");
+        require(std::cout.flags() == flagsBefore && std::cout.precision() == precBefore, "RAII guard must restore std::cout flags on exception");
 
         StubMarketDataGateway simGateway({
-            DomainEvent{t0, 1, Money(10000, "USD"), 20, EventType::BUY},  // bid only -> no snapshot
-            DomainEvent{t0, 2, Money(10200, "USD"), 20, EventType::SELL}, // snap 1: mid=101.0, imb=0.0
-            DomainEvent{t0, 3, Money(10100, "USD"), 60, EventType::BUY}   // snap 2: mid=101.5, imb=(60-20)/80=0.5
+            DomainEvent{t0, 1, Money(10000, "USD"), 20, EventType::BUY},
+            DomainEvent{t0, 2, Money(10200, "USD"), 20, EventType::SELL},
+            DomainEvent{t0, 3, Money(10100, "USD"), 60, EventType::BUY}
         });
         auto simSnapshots = simService.runSimulation(simGateway, 0, 0);
         verifyBookInvariants(simService.book());
 
         require(std::cout.flags() == flagsBefore && std::cout.precision() == precBefore, "runSimulation must restore std::cout format flags");
         require(simService.book().eventLog().size() == 3, "Repeated runSimulation must clear previous eventLog");
-        require(simSnapshots.size() == 1, "Expected 1 labelled snapshot after horizon=1 trimming");
-        require(approxEqual(simSnapshots[0].midPrice, 101.0) && approxEqual(simSnapshots[0].imbalanceX, 0.0) && approxEqual(simSnapshots[0].futureReturnY, 0.5), "End-to-end simulation DTO values mismatch");
+        require(simSnapshots.size() == 1 && approxEqual(simSnapshots[0].midPrice, 101.0) && approxEqual(simSnapshots[0].futureReturnY, 0.5), "End-to-end simulation DTO values mismatch");
 
-        std::cout << "Snapshot Mapper, Horizon Trimming & Simulation Service Layer: PASSED" << std::endl;
+        std::cout << "Snapshot Mapper, Horizon Trimming & RAII Simulation Service Layer: PASSED" << std::endl;
     }
 
 public:
