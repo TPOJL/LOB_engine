@@ -25,13 +25,15 @@ The codebase strictly adheres to **Martin Fowler's *Patterns of Enterprise Appli
 | :--- | :--- | :--- |
 | **Money & Value Object** | [`include/Money.hpp`](include/Money.hpp) | Exact 64-bit integer fixed-point monetary representation (`int64_t` cents + fixed `char[8]` currency buffer, 16 bytes trivially copyable), currency-mismatch guards, and remainder-preserving proportional allocation (`allocate()`). |
 | **Domain Event & Special Case** | [`include/DomainEvent.hpp`](include/DomainEvent.hpp) | Immutable representation of standardized market events (`BUY`, `SELL`, `MODIFY`, `CANCEL`) paired with `nullEvent()` and `endOfStream()` Special Case factories. |
-| **Separated Interface** | [`include/IMarketDataGateway.hpp`](include/IMarketDataGateway.hpp)<br>[`include/ISnapshotMapper.hpp`](include/ISnapshotMapper.hpp) | Pure abstract contracts decoupling the engine and service layer from concrete data sources and feature-extraction formulas. |
+| **Separated Interface** | [`include/IMarketDataGateway.hpp`](include/IMarketDataGateway.hpp)<br>[`include/ISnapshotMapper.hpp`](include/ISnapshotMapper.hpp)<br>[`include/IAnalyzerPlugin.hpp`](include/IAnalyzerPlugin.hpp) | Pure abstract contracts decoupling the engine and service layer from concrete data sources, snapshot mappers, and analytical plugins. |
 | **Gateway** | [`include/MarketDataGateway.hpp`](include/MarketDataGateway.hpp) | Encapsulates external LOBSTER CSV streaming (`parseCsvLine`) and translates exchange execution records (`Type 4`) into synthetic aggressive `BUY`/`SELL` domain orders so the matching engine executes all fills end-to-end. |
 | **Service Stub** | [`include/IMarketDataGateway.hpp`](include/IMarketDataGateway.hpp) | `StubMarketDataGateway` provides deterministic in-memory event streams for isolated unit testing without file system I/O. |
 | **Domain Model & Event Sourcing** | [`include/LimitOrderBook.hpp`](include/LimitOrderBook.hpp) | Pure, console-I/O-free matching core maintaining bid/ask price trees, FIFO queues, an $O(1)$ `OrderHandle` index, optional `FillCallback`, exception-safe `m_eventLog`, `clear()`, and deterministic `replay()`. |
-| **Data Transfer Object (DTO)** | [`include/BookSnapshotDTO.hpp`](include/BookSnapshotDTO.hpp) | Lightweight, logic-free transport structure carrying extracted microstructure features (`timestamp`, `midPrice`, `imbalanceX`, `futureReturnY`) to downstream statistical analyzers. |
+| **Data Transfer Object (DTO)** | [`include/BookSnapshotDTO.hpp`](include/BookSnapshotDTO.hpp)<br>[`include/AnalysisResultDTO.hpp`](include/AnalysisResultDTO.hpp) | Lightweight, logic-free transport structures carrying extracted microstructure features (`timestamp`, `midPrice`, `imbalanceX`, `futureReturnY`) and statistical plugin outputs (`pearsonCorrelation`, means, sample count). |
 | **Mapper** | [`include/BookSnapshotMapper.hpp`](include/BookSnapshotMapper.hpp) | Translates `LimitOrderBook` domain state into `BookSnapshotDTO` records in $O(1)$ time and trims trailing unlabelled `horizonSteps` rows in `populateFutureReturns()` to prevent synthetic zero-return bias. |
-| **Service Layer** | [`include/MarketSimulationService.hpp`](include/MarketSimulationService.hpp)<br>[`include/SelfTestService.hpp`](include/SelfTestService.hpp) | Defines the application boundary: orchestrates clean simulation resets, fill logging, periodic DTO extraction, stream-format restoration, and exhaustive Release-safe invariant self-tests. |
+| **Layer Supertype** | [`include/AnalyzerPluginBase.hpp`](include/AnalyzerPluginBase.hpp) | Shared base abstraction for all concrete analyzer plugins handling plugin identity and minimum-sample validation before delegating to `computeMetrics()`. |
+| **Plugin & Registry** | [`include/SimplePlugin.hpp`](include/SimplePlugin.hpp)<br>[`include/PluginRegistry.hpp`](include/PluginRegistry.hpp) | Runtime-pluggable statistical analyzers registered and instantiated by configuration name (`PluginRegistry::create("simple")`) without coupling the simulation service to concrete algorithms. |
+| **Service Layer** | [`include/MarketSimulationService.hpp`](include/MarketSimulationService.hpp)<br>[`include/SelfTestService.hpp`](include/SelfTestService.hpp) | Defines the application boundary: orchestrates clean simulation resets, fill logging, periodic DTO extraction, plugin execution (`runAnalysis`), RAII stream-format restoration, and exhaustive Release-safe invariant self-tests. |
 
 ---
 
@@ -120,11 +122,44 @@ classDiagram
         +populateFutureReturns(vector~BookSnapshotDTO~ snapshots, size_t horizonSteps) void
     }
 
+    class AnalysisResultDTO {
+        <<DTO>>
+        +string pluginName
+        +size_t sampleCount
+        +double pearsonCorrelation
+        +bool valid
+    }
+
+    class IAnalyzerPlugin {
+        <<Separated Interface / Plugin>>
+        +name()* const char*
+        +analyze(vector~BookSnapshotDTO~ snapshots)* AnalysisResultDTO
+    }
+
+    class AnalyzerPluginBase {
+        <<Layer Supertype>>
+        -string m_name
+        #computeMetrics(vector~BookSnapshotDTO~ snapshots)* AnalysisResultDTO
+    }
+
+    class SimplePlugin {
+        <<Plugin>>
+        #computeMetrics(vector~BookSnapshotDTO~ snapshots) AnalysisResultDTO
+    }
+
+    class PluginRegistry {
+        <<Registry>>
+        +instance()$ PluginRegistry
+        +registerPlugin(string name, Factory factory) void
+        +create(string name) unique_ptr~IAnalyzerPlugin~
+    }
+
     class MarketSimulationService {
         <<Service Layer>>
         -LimitOrderBook m_book
         -ISnapshotMapper m_snapshotMapper
         +runSimulation(IMarketDataGateway gateway, uint64_t maxPrintEvents, size_t maxPrintSnapshots) vector~BookSnapshotDTO~
+        +runAnalysis(vector~BookSnapshotDTO~ snapshots, IAnalyzerPlugin plugin) AnalysisResultDTO
     }
 
     class SelfTestService {
@@ -140,13 +175,20 @@ classDiagram
     ISnapshotMapper <|.. BookSnapshotMapper : implements
     ISnapshotMapper ..> LimitOrderBook : reads state
     ISnapshotMapper ..> BookSnapshotDTO : creates
+    IAnalyzerPlugin <|.. AnalyzerPluginBase : implements
+    AnalyzerPluginBase <|-- SimplePlugin : extends
+    IAnalyzerPlugin ..> BookSnapshotDTO : consumes
+    IAnalyzerPlugin ..> AnalysisResultDTO : returns
+    PluginRegistry ..> IAnalyzerPlugin : creates
     MarketSimulationService *-- LimitOrderBook : owns
     MarketSimulationService --> ISnapshotMapper : uses
     MarketSimulationService ..> IMarketDataGateway : coordinates
     MarketSimulationService ..> BookSnapshotDTO : returns
+    MarketSimulationService ..> IAnalyzerPlugin : invokes
     SelfTestService ..> MarketSimulationService : tests
     SelfTestService ..> MarketDataGateway : tests CSV parser
     SelfTestService ..> StubMarketDataGateway : uses
+    SelfTestService ..> PluginRegistry : tests
 ```
 
 ---
@@ -188,7 +230,12 @@ LOB_engine/
 │   ├── BookSnapshotDTO.hpp          # Data Transfer Object for statistical features
 │   ├── ISnapshotMapper.hpp          # Separated Interface for snapshot extraction
 │   ├── BookSnapshotMapper.hpp       # O(1) Domain-to-DTO Mapper with tail trimming
-│   ├── MarketSimulationService.hpp  # Service Layer coordinating simulation pipeline
+│   ├── AnalysisResultDTO.hpp        # Data Transfer Object for plugin statistical output
+│   ├── IAnalyzerPlugin.hpp          # Separated Interface & Plugin contract
+│   ├── AnalyzerPluginBase.hpp       # Layer Supertype for analyzer plugins
+│   ├── SimplePlugin.hpp             # Pearson correlation & summary statistics plugin
+│   ├── PluginRegistry.hpp           # Registry & runtime plugin factory
+│   ├── MarketSimulationService.hpp  # Service Layer coordinating simulation & plugin analysis
 │   └── SelfTestService.hpp          # Release-safe Diagnostic Service Layer & invariant checks
 ├── txt/
 │   ├── 2026-12-01_pre_refactoring_code_audit.txt  # Pre-refactoring code audit
@@ -232,9 +279,15 @@ FIFO, Sweeps, 64-bit Volumes, Duplicate IDs, Exception Safety & Self-Replay: PAS
 === 4. BookSnapshotMapper & MarketSimulationService Tests ===
 Snapshot Mapper, Horizon Trimming & RAII Simulation Service Layer: PASSED
 
+=== 5. Analyzer Plugin, Layer Supertype & Registry Tests ===
+IAnalyzerPlugin, Layer Supertype, SimplePlugin & PluginRegistry: PASSED
+
 === LOBSTER MarketSimulationService (Service Layer) ===
 Reading from: ../MSFT_data/MSFT_message.csv
 ... (665139 more events processed)
 Simulation finished in 125.61 ms | Total logged events: 665149 | Captured snapshots: 6650 | Active resting orders: 4329
 Final Best Bid: 30.13 USD (vol: 50626) | Final Best Ask: 30.14 USD (vol: 16600)
+
+=== Analyzer Plugin Result ===
+[Plugin=simple | valid=true | samples=6650 | meanMidPrice=30.5497 | meanImbalanceX=-0.0036 | meanFutureReturnY=-0.000129 | corr(X,Y)=0.4524]
 ```

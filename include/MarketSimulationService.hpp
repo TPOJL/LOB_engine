@@ -6,6 +6,7 @@
 #include <iomanip>
 #include <iostream>
 #include <vector>
+#include "IAnalyzerPlugin.hpp"
 #include "IMarketDataGateway.hpp"
 #include "ISnapshotMapper.hpp"
 #include "LimitOrderBook.hpp"
@@ -128,6 +129,13 @@ public:
         }
 
         return snapshots;
+    }
+
+    /**
+     * @brief Delegates snapshot analysis to any IAnalyzerPlugin implementation (Separated Interface).
+     */
+    [[nodiscard]] AnalysisResultDTO runAnalysis(const std::vector<BookSnapshotDTO>& snapshots, const IAnalyzerPlugin& plugin) const {
+        return plugin.analyze(snapshots);
     }
 
     [[nodiscard]] const LimitOrderBook& book() const noexcept { return m_book; }

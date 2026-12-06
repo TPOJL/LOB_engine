@@ -6,6 +6,7 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -15,6 +16,8 @@
 #include "MarketDataGateway.hpp"
 #include "MarketSimulationService.hpp"
 #include "Money.hpp"
+#include "PluginRegistry.hpp"
+#include "SimplePlugin.hpp"
 
 namespace lob {
 
@@ -539,12 +542,111 @@ private:
         std::cout << "Snapshot Mapper, Horizon Trimming & RAII Simulation Service Layer: PASSED" << std::endl;
     }
 
+    static void runPluginAndRegistryTests() {
+        std::cout << "\n=== 5. Analyzer Plugin, Layer Supertype & Registry Tests ===" << std::endl;
+        TimePoint t0{};
+
+        // Local test plugin proving Layer Supertype reuse & runtime interchangeability
+        class DummyPlugin : public AnalyzerPluginBase {
+        protected:
+            AnalysisResultDTO computeMetrics(const std::vector<BookSnapshotDTO>& snapshots) const override {
+                AnalysisResultDTO r;
+                r.sampleCount = snapshots.size();
+                r.pearsonCorrelation = 0.42;
+                r.valid = true;
+                return r;
+            }
+        public:
+            DummyPlugin() : AnalyzerPluginBase("dummy", 1) {}
+        };
+
+        PluginRegistry reg;
+        reg.registerPlugin("simple", []() { return std::unique_ptr<IAnalyzerPlugin>(new SimplePlugin()); });
+        reg.registerPlugin("dummy", []() { return std::unique_ptr<IAnalyzerPlugin>(new DummyPlugin()); });
+
+        require(reg.hasPlugin("simple") && reg.hasPlugin("dummy") && !reg.hasPlugin("missing"), "PluginRegistry::hasPlugin failed");
+
+        auto simple = reg.create("simple");
+        auto dummy = reg.create("dummy");
+        require(std::strcmp(simple->name(), "simple") == 0, "SimplePlugin name mismatch");
+        require(std::strcmp(dummy->name(), "dummy") == 0, "DummyPlugin name mismatch");
+
+        // Layer Supertype insufficient sample guard (0 and 1 snapshots)
+        std::vector<BookSnapshotDTO> emptyVec;
+        AnalysisResultDTO emptyRes = simple->analyze(emptyVec);
+        require(!emptyRes.valid && emptyRes.sampleCount == 0 && emptyRes.pluginName == "simple", "Empty sample guard failed");
+
+        std::vector<BookSnapshotDTO> oneVec = {BookSnapshotDTO{t0, 100.0, 0.5, 0.1}};
+        AnalysisResultDTO oneRes = simple->analyze(oneVec);
+        require(!oneRes.valid && oneRes.sampleCount == 1, "Single sample guard failed");
+
+        // Perfectly positive correlation (+1.0)
+        std::vector<BookSnapshotDTO> posCorr = {
+            BookSnapshotDTO{t0, 100.0, -1.0, -2.0},
+            BookSnapshotDTO{t0, 101.0,  0.0,  0.0},
+            BookSnapshotDTO{t0, 102.0,  1.0,  2.0}
+        };
+        AnalysisResultDTO posRes = simple->analyze(posCorr);
+        require(posRes.valid && posRes.sampleCount == 3, "Positive correlation validity failed");
+        require(approxEqual(posRes.meanMidPrice, 101.0) && approxEqual(posRes.meanImbalanceX, 0.0) && approxEqual(posRes.meanFutureReturnY, 0.0), "SimplePlugin means mismatch");
+        require(approxEqual(posRes.pearsonCorrelation, 1.0), "Perfect positive Pearson correlation must be +1.0");
+
+        // Perfectly negative correlation (-1.0)
+        std::vector<BookSnapshotDTO> negCorr = {
+            BookSnapshotDTO{t0, 100.0, -1.0,  2.0},
+            BookSnapshotDTO{t0, 100.0,  0.0,  0.0},
+            BookSnapshotDTO{t0, 100.0,  1.0, -2.0}
+        };
+        AnalysisResultDTO negRes = simple->analyze(negCorr);
+        require(negRes.valid && approxEqual(negRes.pearsonCorrelation, -1.0), "Perfect negative Pearson correlation must be -1.0");
+
+        // Zero-variance constant return series must yield finite 0.0 (no NaN)
+        std::vector<BookSnapshotDTO> flatSeries = {
+            BookSnapshotDTO{t0, 50.0, -0.5, 0.0},
+            BookSnapshotDTO{t0, 50.0,  0.5, 0.0}
+        };
+        AnalysisResultDTO flatRes = simple->analyze(flatSeries);
+        require(flatRes.valid && std::isfinite(flatRes.pearsonCorrelation) && approxEqual(flatRes.pearsonCorrelation, 0.0), "Zero-variance correlation must be finite 0.0");
+
+        // Non-finite NaN snapshot must be safely skipped
+        std::vector<BookSnapshotDTO> withNan = posCorr;
+        withNan.push_back(BookSnapshotDTO{t0, std::numeric_limits<double>::quiet_NaN(), 0.5, 0.1});
+        AnalysisResultDTO nanRes = simple->analyze(withNan);
+        require(nanRes.valid && nanRes.sampleCount == 3 && approxEqual(nanRes.pearsonCorrelation, 1.0), "NaN snapshot filtering failed");
+
+        // Runtime plugin swapping through MarketSimulationService
+        BookSnapshotMapper mapper;
+        MarketSimulationService simService(mapper, 1, 1);
+        AnalysisResultDTO svcSimple = simService.runAnalysis(posCorr, *simple);
+        AnalysisResultDTO svcDummy = simService.runAnalysis(posCorr, *dummy);
+        require(approxEqual(svcSimple.pearsonCorrelation, 1.0) && approxEqual(svcDummy.pearsonCorrelation, 0.42), "Service Layer runtime plugin swap failed");
+
+        // Registry validation guards
+        bool caughtUnknown = false;
+        try { (void)reg.create("unknown_plugin"); } catch (const std::out_of_range&) { caughtUnknown = true; }
+        require(caughtUnknown, "Unknown plugin name should throw out_of_range");
+
+        bool caughtEmptyName = false;
+        try { reg.registerPlugin("", []() { return std::unique_ptr<IAnalyzerPlugin>(new SimplePlugin()); }); } catch (const std::invalid_argument&) { caughtEmptyName = true; }
+        require(caughtEmptyName, "Empty plugin name should throw invalid_argument");
+
+        bool caughtNullFactory = false;
+        try { reg.registerPlugin("bad", nullptr); } catch (const std::invalid_argument&) { caughtNullFactory = true; }
+        require(caughtNullFactory, "Null plugin factory should throw invalid_argument");
+
+        reg.clear();
+        require(!reg.hasPlugin("simple"), "PluginRegistry::clear() failed");
+
+        std::cout << "IAnalyzerPlugin, Layer Supertype, SimplePlugin & PluginRegistry: PASSED" << std::endl;
+    }
+
 public:
     static void runAll() {
         runMoneyTests();
         runDomainEventAndGatewayTests();
         runMatchingEngineTests();
         runSnapshotAndServiceTests();
+        runPluginAndRegistryTests();
     }
 };
 

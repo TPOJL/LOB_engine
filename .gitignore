@@ -25,6 +25,8 @@ secrets.txt
 .idea/
 *.swp
 *.DS_Store
+~$*.docx
+*.db
 
 # Agent local configurations
 AGENTS.md

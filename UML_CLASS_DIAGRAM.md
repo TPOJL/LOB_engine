@@ -2,7 +2,7 @@
 
 This diagram reflects the **strict UML static dependency and ownership relationships** (who depends on / `#include`s whom) across the currently implemented codebase, structured around Martin Fowler's *Patterns of Enterprise Application Architecture (PoEAA)*.
 
-> **Note:** GitHub renders the Mermaid diagram below natively. As new modules (such as `IAnalyzerPlugin`, `HCRCorrelationAnalyzer`, and `Registry`) are added, this diagram is updated alongside the code.
+> **Note:** GitHub renders the Mermaid diagram below natively. This diagram is updated alongside the codebase whenever new plugins or persistence layers are added.
 
 ```mermaid
 classDiagram
@@ -138,6 +138,47 @@ classDiagram
         +populateFutureReturns(vector~BookSnapshotDTO~ snapshots, size_t horizonSteps) void
     }
 
+    class AnalysisResultDTO {
+        <<DTO>>
+        +string pluginName
+        +size_t sampleCount
+        +double meanMidPrice
+        +double meanImbalanceX
+        +double meanFutureReturnY
+        +double pearsonCorrelation
+        +bool valid
+    }
+
+    class IAnalyzerPlugin {
+        <<Separated Interface / Plugin>>
+        +name()* const char*
+        +analyze(vector~BookSnapshotDTO~ snapshots)* AnalysisResultDTO
+    }
+
+    class AnalyzerPluginBase {
+        <<Layer Supertype>>
+        -string m_name
+        -size_t m_minSamples
+        #computeMetrics(vector~BookSnapshotDTO~ snapshots)* AnalysisResultDTO
+        +name() const char*
+        +analyze(vector~BookSnapshotDTO~ snapshots) AnalysisResultDTO
+    }
+
+    class SimplePlugin {
+        <<Plugin>>
+        #computeMetrics(vector~BookSnapshotDTO~ snapshots) AnalysisResultDTO
+    }
+
+    class PluginRegistry {
+        <<Registry>>
+        -unordered_map~string, Factory~ m_factories
+        +instance()$ PluginRegistry
+        +registerPlugin(string pluginName, Factory factory) void
+        +hasPlugin(string pluginName) bool
+        +create(string pluginName) unique_ptr~IAnalyzerPlugin~
+        +clear() void
+    }
+
     class MarketSimulationService {
         <<Service Layer>>
         -LimitOrderBook m_book
@@ -145,6 +186,7 @@ classDiagram
         -size_t m_snapshotIntervalEvents
         -size_t m_futureHorizonSteps
         +runSimulation(IMarketDataGateway gateway, uint64_t maxPrintEvents, size_t maxPrintSnapshots) vector~BookSnapshotDTO~
+        +runAnalysis(vector~BookSnapshotDTO~ snapshots, IAnalyzerPlugin plugin) AnalysisResultDTO
         +book() LimitOrderBook
     }
 
@@ -156,6 +198,7 @@ classDiagram
         -runDomainEventAndGatewayTests()$ void
         -runMatchingEngineTests()$ void
         -runSnapshotAndServiceTests()$ void
+        -runPluginAndRegistryTests()$ void
         +runAll()$ void
     }
 
@@ -180,16 +223,27 @@ classDiagram
     ISnapshotMapper ..> LimitOrderBook : reads state
     ISnapshotMapper ..> BookSnapshotDTO : creates
 
+    %% Plugin, Layer Supertype & Registry relationships
+    IAnalyzerPlugin <|.. AnalyzerPluginBase : implements
+    AnalyzerPluginBase <|-- SimplePlugin : extends
+    IAnalyzerPlugin ..> BookSnapshotDTO : consumes
+    IAnalyzerPlugin ..> AnalysisResultDTO : returns
+    PluginRegistry ..> IAnalyzerPlugin : creates
+
     %% Service Layer relationships
     MarketSimulationService *-- LimitOrderBook : owns m_book
     MarketSimulationService --> ISnapshotMapper : uses m_snapshotMapper
     MarketSimulationService ..> IMarketDataGateway : coordinates
     MarketSimulationService ..> BookSnapshotDTO : returns vector
+    MarketSimulationService ..> IAnalyzerPlugin : invokes
+    MarketSimulationService ..> AnalysisResultDTO : returns
 
     SelfTestService ..> MarketSimulationService : tests
     SelfTestService ..> MarketDataGateway : tests CSV parser
     SelfTestService ..> StubMarketDataGateway : uses
     SelfTestService ..> BookSnapshotMapper : tests
+    SelfTestService ..> PluginRegistry : tests
+    SelfTestService ..> SimplePlugin : tests
 ```
 
 ## Legend of UML Relationships
@@ -315,6 +369,44 @@ package "Snapshot & Mapping Layer" {
     }
 }
 
+package "Analytical Plugin & Registry Layer" {
+    struct AnalysisResultDTO <<DTO>> {
+        + pluginName : string
+        + sampleCount : size_t
+        + meanMidPrice : double
+        + meanImbalanceX : double
+        + meanFutureReturnY : double
+        + pearsonCorrelation : double
+        + valid : bool
+    }
+
+    interface IAnalyzerPlugin <<Separated Interface / Plugin>> {
+        + {abstract} name() : const char*
+        + {abstract} analyze(snapshots : const vector<BookSnapshotDTO>&) : AnalysisResultDTO
+    }
+
+    abstract class AnalyzerPluginBase <<Layer Supertype>> {
+        - m_name : string
+        - m_minSamples : size_t
+        # {abstract} computeMetrics(snapshots : const vector<BookSnapshotDTO>&) : AnalysisResultDTO
+        + name() : const char*
+        + analyze(snapshots : const vector<BookSnapshotDTO>&) : AnalysisResultDTO
+    }
+
+    class SimplePlugin <<Plugin>> {
+        # computeMetrics(snapshots : const vector<BookSnapshotDTO>&) : AnalysisResultDTO
+    }
+
+    class PluginRegistry <<Registry>> {
+        - m_factories : unordered_map<string, Factory>
+        + {static} instance() : PluginRegistry&
+        + registerPlugin(pluginName : const string&, factory : Factory) : void
+        + hasPlugin(pluginName : const string&) : bool
+        + create(pluginName : const string&) : unique_ptr<IAnalyzerPlugin>
+        + clear() : void
+    }
+}
+
 package "Application Service Layer" {
     class MarketSimulationService <<Service Layer>> {
         - m_book : LimitOrderBook
@@ -322,6 +414,7 @@ package "Application Service Layer" {
         - m_snapshotIntervalEvents : size_t
         - m_futureHorizonSteps : size_t
         + runSimulation(gateway : IMarketDataGateway&, maxPrintEvents : uint64_t, maxPrintSnapshots : size_t) : vector<BookSnapshotDTO>
+        + runAnalysis(snapshots : const vector<BookSnapshotDTO>&, plugin : const IAnalyzerPlugin&) : AnalysisResultDTO
         + book() : LimitOrderBook&
     }
 
@@ -343,14 +436,23 @@ LimitOrderBook ..> DomainEvent
 ISnapshotMapper <|.. BookSnapshotMapper
 ISnapshotMapper ..> LimitOrderBook
 ISnapshotMapper ..> BookSnapshotDTO
+IAnalyzerPlugin <|.. AnalyzerPluginBase
+AnalyzerPluginBase <|-- SimplePlugin
+IAnalyzerPlugin ..> BookSnapshotDTO
+IAnalyzerPlugin ..> AnalysisResultDTO
+PluginRegistry ..> IAnalyzerPlugin
 MarketSimulationService *-- LimitOrderBook
 MarketSimulationService --> ISnapshotMapper
 MarketSimulationService ..> IMarketDataGateway
 MarketSimulationService ..> BookSnapshotDTO
+MarketSimulationService ..> IAnalyzerPlugin
+MarketSimulationService ..> AnalysisResultDTO
 SelfTestService ..> MarketSimulationService
 SelfTestService ..> MarketDataGateway
 SelfTestService ..> StubMarketDataGateway
 SelfTestService ..> BookSnapshotMapper
+SelfTestService ..> PluginRegistry
+SelfTestService ..> SimplePlugin
 @enduml
 ```
 </details>
