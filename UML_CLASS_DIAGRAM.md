@@ -1,4 +1,4 @@
-# UML Class Diagram — LOB Matching Engine & Snapshot Pipeline
+# UML Class Diagram — LOB Matching Engine, Snapshot Pipeline & Plugin Layer
 
 This diagram reflects the **strict UML static dependency and ownership relationships** (who depends on / `#include`s whom) across the currently implemented codebase, structured around Martin Fowler's *Patterns of Enterprise Application Architecture (PoEAA)*.
 
@@ -66,6 +66,7 @@ classDiagram
         -ifstream m_stream
         -string m_lineBuffer
         -uint64_t m_syntheticOrderId
+        -skipSpaces(const char* p)$ const char*
         -mapLobsterEventType(int rawType, int direction)$ EventType
         +filePath() string
         +parseCsvLine(string line, uint64_t syntheticOrderId)$ DomainEvent

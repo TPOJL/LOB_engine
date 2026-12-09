@@ -13,6 +13,7 @@ Developed as part of quantitative and statistical market microstructure research
 * **Compact 16-Byte Overflow-Safe `Money` Value Object:** Martin Fowler's `Money` pattern implemented with `int64_t` fixed-point cents, signed 64-bit / `NaN` / `INT64_MIN` overflow guards, and a fixed `char[8]` currency buffer (`sizeof(Money) == 16`, trivially copyable, zero heap allocations).
 * **High-Throughput Single-Threaded Performance:** Processes **665,149 NASDAQ LOBSTER events at ~5.4M events/sec end-to-end** (CSV ingestion + FIFO matching + snapshot extraction) and **~18.7M events/sec in-memory** (~53 ns mean / **~125 ns p99** per-event latency under `-O3`), automatically reconstructing aggressive spread-crossing orders (`Type 4`).
 * **Strong Exception Safety & Zero-I/O Domain Model (Martin Fowler's PoEAA):** Complete isolation across gateways, domain models (`FillCallback`, 64-bit `PriceLevel::totalVolume`, self-aliasing-safe `replay()`), snapshot mappers (with unlabelled tail trimming), DTOs, and RAII-guarded application service layers.
+* **Runtime-Pluggable Statistical Analysis (`Plugin` + `Layer Supertype` + `Registry`):** Decoupled `IAnalyzerPlugin` contract, shared `AnalyzerPluginBase` validation layer, `PluginRegistry` runtime factory, and `SimplePlugin` computing two-pass Pearson correlation (`corr(imbalanceX, futureReturnY) = +0.4524` across 6,650 real NASDAQ MSFT snapshots).
 * **Release-Safe Self-Tests & Sanitizer Verification:** Comprehensive invariant-checked test suite (`SelfTestService` using always-active `require()` checks safe under `-DNDEBUG`), verified warning-free (`-Wall -Wextra -Werror`) under **AddressSanitizer (ASan)** and **UndefinedBehaviorSanitizer (UBSan)**.
 
 ---
@@ -32,7 +33,8 @@ The codebase strictly adheres to **Martin Fowler's *Patterns of Enterprise Appli
 | **Data Transfer Object (DTO)** | [`include/BookSnapshotDTO.hpp`](include/BookSnapshotDTO.hpp)<br>[`include/AnalysisResultDTO.hpp`](include/AnalysisResultDTO.hpp) | Lightweight, logic-free transport structures carrying extracted microstructure features (`timestamp`, `midPrice`, `imbalanceX`, `futureReturnY`) and statistical plugin outputs (`pearsonCorrelation`, means, sample count). |
 | **Mapper** | [`include/BookSnapshotMapper.hpp`](include/BookSnapshotMapper.hpp) | Translates `LimitOrderBook` domain state into `BookSnapshotDTO` records in $O(1)$ time and trims trailing unlabelled `horizonSteps` rows in `populateFutureReturns()` to prevent synthetic zero-return bias. |
 | **Layer Supertype** | [`include/AnalyzerPluginBase.hpp`](include/AnalyzerPluginBase.hpp) | Shared base abstraction for all concrete analyzer plugins handling plugin identity and minimum-sample validation before delegating to `computeMetrics()`. |
-| **Plugin & Registry** | [`include/SimplePlugin.hpp`](include/SimplePlugin.hpp)<br>[`include/PluginRegistry.hpp`](include/PluginRegistry.hpp) | Runtime-pluggable statistical analyzers registered and instantiated by configuration name (`PluginRegistry::create("simple")`) without coupling the simulation service to concrete algorithms. |
+| **Plugin** | [`include/IAnalyzerPlugin.hpp`](include/IAnalyzerPlugin.hpp)<br>[`include/SimplePlugin.hpp`](include/SimplePlugin.hpp) | Runtime-pluggable statistical analyzer (`SimplePlugin`) linked by configuration name rather than compile-time coupling, computing microstructure means and Pearson correlation `corr(X, Y)` with zero console I/O. |
+| **Registry** | [`include/PluginRegistry.hpp`](include/PluginRegistry.hpp) | Well-known lookup and factory registry (`PluginRegistry::instance()`) registering and instantiating `IAnalyzerPlugin` implementations dynamically by configuration name (`create("simple")`). |
 | **Service Layer** | [`include/MarketSimulationService.hpp`](include/MarketSimulationService.hpp)<br>[`include/SelfTestService.hpp`](include/SelfTestService.hpp) | Defines the application boundary: orchestrates clean simulation resets, fill logging, periodic DTO extraction, plugin execution (`runAnalysis`), RAII stream-format restoration, and exhaustive Release-safe invariant self-tests. |
 
 ---
@@ -185,10 +187,12 @@ classDiagram
     MarketSimulationService ..> IMarketDataGateway : coordinates
     MarketSimulationService ..> BookSnapshotDTO : returns
     MarketSimulationService ..> IAnalyzerPlugin : invokes
+    MarketSimulationService ..> AnalysisResultDTO : returns
     SelfTestService ..> MarketSimulationService : tests
     SelfTestService ..> MarketDataGateway : tests CSV parser
     SelfTestService ..> StubMarketDataGateway : uses
     SelfTestService ..> PluginRegistry : tests
+    SelfTestService ..> SimplePlugin : tests
 ```
 
 ---
@@ -240,7 +244,7 @@ LOB_engine/
 ├── txt/
 │   ├── 2026-12-01_pre_refactoring_code_audit.txt  # Pre-refactoring code audit
 │   └── 2026-12-06_deep_corner_case_audit.txt      # UB, overflow & corner-case audit
-├── AGENTS.md                        # Architectural & multi-mode verification rules
+├── LOB_functional_part.docx         # Functional specification & Martin Fowler pattern mapping
 ├── main.cpp                         # Minimal application entry point
 ├── UML_CLASS_DIAGRAM.md             # Full Mermaid & PlantUML class diagrams
 └── README.md
